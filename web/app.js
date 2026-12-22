@@ -313,6 +313,7 @@
     notify("");
     $("editor").hidden = false;
     $("home").hidden = true;
+    $("restore").hidden = state.rulesVersion == null || !state.initialConfig;
     $("revision").textContent =
       state.rulesVersion == null
         ? "沿用宿主初始配置，保存后以本页为准"
@@ -529,6 +530,28 @@
     $("refresh").onclick = () => action(refresh);
     $("editor").oninput = dirty;
     $("save").onclick = save;
+    $("restore").onclick = () => {
+      const next = mode(state.initialConfig);
+      confirmAction(
+        "恢复宿主配置？",
+        "将永久删除本页保存的策略并丢弃草稿，恢复宿主配置和原有前缀规则。恢复后为" +
+          modes[next][0] +
+          "，" +
+          modes[next][1] +
+          "。审计记录保留。",
+        next === "enforce" ? "恢复并正式拦截" : "确认恢复",
+        () =>
+          action(async () => {
+            const reply = await post("policy/restore", {
+              expectedVersion: state.rulesVersion,
+            });
+            Object.assign(state, reply);
+            render();
+            back();
+            notify("已恢复宿主配置");
+          }),
+      );
+    };
     $("cancel").onclick = () =>
       maybeDiscard(() => {
         notify("");

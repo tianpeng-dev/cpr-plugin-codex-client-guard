@@ -41,6 +41,7 @@ pub fn registration() -> ManagementRegistration {
         routes: vec![
             get("api/overview"),
             post("api/policy"),
+            post("api/policy/restore"),
             post("api/rules"),
             post("api/rules/reload"),
             post("api/audit/clear"),
@@ -131,6 +132,20 @@ async fn route(
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/overview") => overview(config, store, &call).await,
         ("POST", "api/policy") => update_policy(store, &call).await,
+        ("POST", "api/policy/restore") => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct RestorePayload {
+                expected_version: u64,
+            }
+            let payload: RestorePayload = serde_json::from_slice(&call.payload)
+                .map_err(|_| ApiError::invalid("请提交当前策略版本号"))?;
+            let saved = store
+                .restore_policy(&call.host, payload.expected_version)
+                .await
+                .map_err(save_error)?;
+            json_reply(&json!({"config":config,"rules":saved.rules,"rulesVersion":saved.version}))
+        }
         ("POST", "api/rules") => update_rules(config, store, &call).await,
         ("POST", "api/rules/reload") => reload_rules(store, &call).await,
         ("POST", "api/audit/clear") => clear_audit(store, &call).await,

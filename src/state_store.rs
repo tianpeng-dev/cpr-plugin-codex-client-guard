@@ -11,7 +11,8 @@ use std::{
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::host::{
-        STATE_GET, STATE_PUT, StateGetRequest, StateGetResult, StatePutRequest, StatePutResult,
+        STATE_DELETE, STATE_GET, STATE_PUT, StateDeleteRequest, StateDeleteResult, StateGetRequest,
+        StateGetResult, StatePutRequest, StatePutResult,
     },
     client::{HostClient, SessionError},
 };
@@ -327,6 +328,52 @@ impl GuardStore {
             }
         }
         guard.snapshot()
+    }
+
+    // Validate inherited rules before removing the override. The old namespaces stay intact.
+    pub async fn restore_policy(
+        &self,
+        host: &HostClient,
+        expected_version: u64,
+    ) -> Result<RulesSnapshot, SaveRulesError> {
+        let _load_guard = self.inner.rules_load_lock.lock().await;
+        let (rules, _) = read_document::<DynamicRules>(host, RULES_NAMESPACE)
+            .await
+            .map_err(SaveRulesError::Host)?;
+        let rules = rules
+            .validate_and_dedup()
+            .map_err(SaveRulesError::Validation)?;
+        let req = StateDeleteRequest {
+            namespace: POLICY_NAMESPACE.into(),
+            key: CURRENT_STATE_KEY.into(),
+            expected_version,
+        };
+        let fault = || {
+            SaveRulesError::Host(PluginFault::new(
+                ErrorCode::Fault,
+                "无法确认策略删除结果，请重新载入",
+            ))
+        };
+        let reply = host
+            .call(
+                STATE_DELETE,
+                serde_json::to_value(req).map_err(|_| fault())?,
+                Vec::new(),
+            )
+            .await
+            .map_err(|e| SaveRulesError::Host(e.into_plugin_fault()))?;
+        let result: StateDeleteResult =
+            serde_json::from_value(reply.result).map_err(|_| fault())?;
+        if !result.deleted {
+            return Err(fault());
+        }
+        let mut guard = self.inner.rules.write().await;
+        guard.config = None;
+        guard.rules = rules;
+        guard.version = None;
+        guard.state = RulesLoadState::Ready;
+        guard.last_error = None;
+        Ok(guard.snapshot())
     }
 
     /// True optimistic concurrency CAS: uses the caller-supplied `expected_version` directly.

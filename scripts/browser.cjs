@@ -21,6 +21,7 @@ for (const [key, option] of Object.entries(
     page.on("pageerror", (e) => errors.push(e.message));
     const data = {
       config,
+      initialConfig: config,
       rules: { extraAllowedUaPrefixes: [], extraBlockedUaPrefixes: [] },
       rulesVersion: null,
       rulesLoadState: "ready",
@@ -53,6 +54,13 @@ for (const [key, option] of Object.entries(
           );
           Object.assign(data, update, { rulesVersion: 1 });
         }
+      } else if (path === "api/policy/restore") {
+        assert.equal(JSON.parse(body).expectedVersion, data.rulesVersion);
+        Object.assign(data, {
+          config,
+          rulesVersion: null,
+          rules: { extraAllowedUaPrefixes: [], extraBlockedUaPrefixes: [] },
+        });
       } else if (path === "api/audit/clear") {
         data.audit = {
           totalChecked: 0,
@@ -127,6 +135,16 @@ for (const [key, option] of Object.entries(
     await click("#yes");
     await page.getByText("暂无命中记录").waitFor();
     assert.deepEqual(data.rules.extraAllowedUaPrefixes, ["Local/"]);
+    await click("#edit");
+    await click("[data-panel=advanced]");
+    await click("#restore");
+    await click("#no");
+    assert.equal(data.rulesVersion, 2);
+    await click("#restore");
+    await click("#yes");
+    await ready();
+    assert.equal(data.rulesVersion, null);
+    assert.equal(data.config.allowSdk, config.allowSdk);
     assert.deepEqual(errors, []);
     console.log("Chrome checks passed");
   } finally {
