@@ -1,8 +1,11 @@
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
-    call::management::{
-        ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
-        ManagementResponse, ManagementRoute,
+    call::{
+        management::{
+            ManagementPage, ManagementRegistration, ManagementRequest, ManagementResource,
+            ManagementResponse, ManagementRoute,
+        },
+        middleware::MiddlewareHeader,
     },
     client::{TypedCall, TypedReply},
 };
@@ -12,7 +15,7 @@ use serde_json::json;
 use crate::{
     config::{DynamicRules, GuardConfig},
     detector::{HeaderSignals, evaluate},
-    state_store::GuardStore,
+    state_store::{GuardStore, SaveRulesError},
 };
 
 const JSON_CONTENT_TYPE: &str = "application/json";
@@ -37,6 +40,7 @@ pub fn registration() -> ManagementRegistration {
         routes: vec![
             get("api/overview"),
             post("api/rules"),
+            post("api/rules/reload"),
             post("api/audit/clear"),
             post("api/simulate"),
         ],
@@ -51,7 +55,8 @@ pub fn registration() -> ManagementRegistration {
             id: "codex-client-guard".to_owned(),
             title: "Codex 客户端护盾".to_owned(),
             description: Some(
-                "限制 Codex 渠道仅允许官方客户端，查看拦截审计、动态白黑名单与规则模拟".to_owned(),
+                "限制 OpenAI OAuth（Codex）渠道客户端特征，查看运行健康、拦截审计与规则模拟"
+                    .to_owned(),
             ),
             entry: "web/index.html".to_owned(),
             icon: None,
@@ -89,7 +94,11 @@ impl ApiError {
 impl From<PluginFault> for ApiError {
     fn from(error: PluginFault) -> Self {
         if error.code == ErrorCode::Conflict {
-            Self::new(409, "conflict", "规则已被其他会话更新，请刷新后重试")
+            Self::new(
+                409,
+                "conflict",
+                "动态规则已被其他会话修改，请刷新最新规则并合并后再保存",
+            )
         } else {
             Self::new(502, "host_callback", "宿主状态读写未完成")
         }
@@ -123,6 +132,7 @@ async fn route(
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/overview") => overview(config, store, &call).await,
         ("POST", "api/rules") => update_rules(store, &call).await,
+        ("POST", "api/rules/reload") => reload_rules(store, &call).await,
         ("POST", "api/audit/clear") => clear_audit(store, &call).await,
         ("POST", "api/simulate") => simulate(config, store, &call).await,
         _ => Err(ApiError::new(404, "not_found", "未找到管理接口")),
@@ -136,45 +146,81 @@ async fn overview(
 ) -> ApiResult {
     let rules = store.get_rules(&call.host).await;
     let audit = store.snapshot_audit(&call.host).await;
+    let health = store.health_metrics().await;
     json_reply(&json!({
         "config": config,
-        "rules": rules,
+        "rules": rules.rules,
+        "rulesVersion": rules.version,
+        "rulesLoadState": rules.load_state,
+        "rulesLastError": rules.last_error,
         "audit": audit,
+        "health": health,
     }))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RulesPayload {
-    #[serde(default)]
+    expected_version: Option<u64>,
     extra_allowed_ua_prefixes: Vec<String>,
-    #[serde(default)]
     extra_blocked_ua_prefixes: Vec<String>,
 }
 
 async fn update_rules(store: &GuardStore, call: &TypedCall<ManagementRequest>) -> ApiResult {
     let payload: RulesPayload = serde_json::from_slice(&call.payload)
-        .map_err(|_| ApiError::invalid("规则 JSON 格式无效"))?;
+        .map_err(|err| ApiError::invalid(format!("规则提交格式无效，须包含完整字段: {err}")))?;
+
     let saved = store
         .save_rules(
             &call.host,
+            payload.expected_version,
             DynamicRules {
                 extra_allowed_ua_prefixes: payload.extra_allowed_ua_prefixes,
                 extra_blocked_ua_prefixes: payload.extra_blocked_ua_prefixes,
             },
         )
-        .await?;
-    json_reply(&json!({ "rules": saved }))
+        .await
+        .map_err(|err| match err {
+            SaveRulesError::Validation(msg) => ApiError::invalid(msg),
+            SaveRulesError::Host(fault) => ApiError::from(fault),
+        })?;
+
+    json_reply(&json!({
+        "rules": saved.rules,
+        "rulesVersion": saved.version,
+        "rulesLoadState": saved.load_state,
+        "rulesLastError": saved.last_error,
+    }))
+}
+
+async fn reload_rules(store: &GuardStore, call: &TypedCall<ManagementRequest>) -> ApiResult {
+    let reloaded = store.reload_rules(&call.host).await;
+    json_reply(&json!({
+        "rules": reloaded.rules,
+        "rulesVersion": reloaded.version,
+        "rulesLoadState": reloaded.load_state,
+        "rulesLastError": reloaded.last_error,
+    }))
 }
 
 async fn clear_audit(store: &GuardStore, call: &TypedCall<ManagementRequest>) -> ApiResult {
     let audit = store.clear_audit(&call.host).await?;
-    json_reply(&json!({ "audit": audit }))
+    let health = store.health_metrics().await;
+    json_reply(&json!({
+        "audit": audit,
+        "health": health,
+    }))
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SimulatePayload {
+    #[serde(default = "default_provider")]
+    provider: String,
+    #[serde(default = "default_account_kind")]
+    account_kind: String,
+    #[serde(default = "default_operation")]
+    operation: String,
     #[serde(default)]
     user_agent: String,
     #[serde(default)]
@@ -187,6 +233,18 @@ struct SimulatePayload {
     endpoint: String,
 }
 
+fn default_provider() -> String {
+    "openai".to_owned()
+}
+
+fn default_account_kind() -> String {
+    "oauth".to_owned()
+}
+
+fn default_operation() -> String {
+    "generate".to_owned()
+}
+
 fn default_endpoint() -> String {
     "/v1/responses".to_owned()
 }
@@ -197,30 +255,57 @@ async fn simulate(
     call: &TypedCall<ManagementRequest>,
 ) -> ApiResult {
     let payload: SimulatePayload = serde_json::from_slice(&call.payload)
-        .map_err(|_| ApiError::invalid("模拟请求 JSON 格式无效"))?;
+        .map_err(|err| ApiError::invalid(format!("模拟请求格式无效: {err}")))?;
     let rules = store.get_rules(&call.host).await;
 
-    let signals = HeaderSignals {
-        user_agent: (!payload.user_agent.trim().is_empty()).then_some(payload.user_agent.as_str()),
-        originator: (!payload.originator.trim().is_empty()).then_some(payload.originator.as_str()),
-        version: (!payload.version.trim().is_empty()).then_some(payload.version.as_str()),
-        x_client_name: (!payload.x_client_name.trim().is_empty())
-            .then_some(payload.x_client_name.as_str()),
-    };
+    let mut synthetic_headers = Vec::with_capacity(4);
+    if !payload.user_agent.trim().is_empty() {
+        synthetic_headers.push(MiddlewareHeader {
+            name: "user-agent".to_owned(),
+            value: payload.user_agent.as_bytes().to_vec(),
+        });
+    }
+    if !payload.originator.trim().is_empty() {
+        synthetic_headers.push(MiddlewareHeader {
+            name: "originator".to_owned(),
+            value: payload.originator.as_bytes().to_vec(),
+        });
+    }
+    if !payload.version.trim().is_empty() {
+        synthetic_headers.push(MiddlewareHeader {
+            name: "version".to_owned(),
+            value: payload.version.as_bytes().to_vec(),
+        });
+    }
+    if !payload.x_client_name.trim().is_empty() {
+        synthetic_headers.push(MiddlewareHeader {
+            name: "x-client-name".to_owned(),
+            value: payload.x_client_name.as_bytes().to_vec(),
+        });
+    }
+    let signals = HeaderSignals::from_middleware_headers(&synthetic_headers);
 
-    let result = evaluate(signals, &payload.endpoint, config, &rules);
-    let effective_action = if !config.enabled {
-        "bypassed_disabled"
+    let result = evaluate(signals, &payload.endpoint, config, &rules.rules);
+
+    let (effective_action, scope_reason) = if !config.enabled {
+        ("bypassed_disabled", "护盾总开关已关闭")
+    } else if payload.operation.eq_ignore_ascii_case("query") {
+        ("bypassed_query", "只读目录/查询请求始终放行")
+    } else if !GuardConfig::is_protected_provider(Some(payload.provider.as_str())) {
+        ("bypassed_provider", "非 OpenAI 渠道，不受本插件限制")
+    } else if config.oauth_only && !payload.account_kind.eq_ignore_ascii_case("oauth") {
+        ("bypassed_non_oauth", "仅限制 OAuth 账号，API Key 上游放行")
     } else if result.allowed {
-        "allowed"
+        ("allowed", "命中允许规则")
     } else if config.dry_run {
-        "dry_run"
+        ("dry_run", "影子模式：记录违规但放行")
     } else {
-        "blocked"
+        ("blocked", "返回宿主原生 HTTP 403 policy_denied")
     };
 
     json_reply(&json!({
         "effectiveAction": effective_action,
+        "scopeReason": scope_reason,
         "result": result,
     }))
 }

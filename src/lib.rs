@@ -3,7 +3,6 @@ pub mod config;
 pub mod detector;
 pub mod management;
 pub mod middleware;
-pub mod response;
 pub mod state_store;
 
 use std::sync::Arc;

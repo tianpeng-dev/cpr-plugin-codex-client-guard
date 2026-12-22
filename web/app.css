@@ -71,6 +71,12 @@ body {
   border-color: transparent;
 }
 
+.banner.warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: transparent;
+}
+
 .banner.success {
   background: var(--ok-bg);
   color: var(--ok);
@@ -170,6 +176,10 @@ h2 {
   font-size: 12px;
 }
 
+.meta-line {
+  margin-bottom: 8px;
+}
+
 .stat-card {
   padding: 14px 16px;
 }
@@ -212,6 +222,18 @@ h2 {
   font-size: 12px;
 }
 
+.tag-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: transparent;
+}
+
+.tag-danger {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: transparent;
+}
+
 .preset-row {
   display: flex;
   flex-wrap: wrap;
@@ -246,6 +268,19 @@ h2 {
   gap: 10px;
 }
 
+.field-row-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .field-row,
+  .field-row-3 {
+    grid-template-columns: 1fr;
+  }
+}
+
 .field {
   display: flex;
   flex-direction: column;
@@ -275,6 +310,7 @@ h2 {
 .form-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 2px;
 }
@@ -288,8 +324,13 @@ h2 {
   cursor: pointer;
 }
 
+.btn-sm {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+
 .btn:disabled {
-  opacity: 0.6;
+  opacity: 0.55;
   cursor: not-allowed;
 }
 

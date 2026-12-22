@@ -1,21 +1,20 @@
 use std::collections::BTreeMap;
 
 use gateway_plugin_sdk::{
-    PluginFault,
+    ErrorCode, PluginFault,
     call::{
-        host::{LOG, LogLevel, LogRequest},
-        middleware::MiddlewareTransport,
+        host::{LOG, LogLevel, LogRequest, LogResult},
+        middleware::{MiddlewareMount, MiddlewareTransport},
     },
     client::{HostClient, MiddlewareResponse, RequestCall},
 };
 use serde_json::json;
 
 use crate::{
-    account_cache::AccountKindCache,
-    config::{GuardConfig, truncate_utf8},
+    account_cache::{AccountClassification, AccountKindCache},
+    config::{FallbackPolicy, GuardConfig, TARGET_PROVIDER_OPENAI, truncate_utf8},
     detector::{HeaderSignals, evaluate},
-    response::build_rejection_response,
-    state_store::{AuditEvent, GuardStore, now_ms},
+    state_store::{AuditAction, AuditEvent, GuardStore, now_ms},
 };
 
 pub async fn handle_attempt(
@@ -24,45 +23,127 @@ pub async fn handle_attempt(
     accounts: &AccountKindCache,
     call: RequestCall,
 ) -> Result<MiddlewareResponse, PluginFault> {
-    if !config.enabled {
-        return call.next.run(call.request).await;
-    }
-
-    // Read-only catalog queries (e.g. /v1/models) can bypass client restriction.
-    if config.allow_catalog_queries && call.request.head.operation.eq_ignore_ascii_case("query") {
-        return call.next.run(call.request).await;
-    }
-
-    // Only guard configured target providers (default: ["openai"]).
-    let provider = call.request.head.provider.as_deref();
-    if !config.matches_provider(provider) {
-        return call.next.run(call.request).await;
-    }
-
-    // Optional oauthOnly: skip non-OAuth accounts (e.g. plain OpenAI API Key upstreams).
-    if config.oauth_only
-        && let (Some(provider_id), Some(account_id)) =
-            (provider, call.request.head.account_id.as_deref())
-        && let Some(false) = accounts.is_oauth(&call.host, provider_id, account_id).await
+    // 1. Always bypass when disabled, outside attempt mount, or for read-only catalog/usage queries.
+    if !config.enabled
+        || call.request.head.mount != MiddlewareMount::Attempt
+        || call.request.head.operation.eq_ignore_ascii_case("query")
     {
         return call.next.run(call.request).await;
     }
 
-    let dynamic_rules = store.get_rules(&call.host).await;
-    let signals = HeaderSignals::from_middleware_headers(&call.request.head.headers);
-    let result = evaluate(signals, &call.request.head.endpoint, config, &dynamic_rules);
-
-    if result.allowed {
-        store.record_allowed(&call.host).await;
+    // 2. Strictly protect OpenAI channel only; Antigravity / xAI / other providers always pass through.
+    if !GuardConfig::is_protected_provider(call.request.head.provider.as_deref()) {
         return call.next.run(call.request).await;
     }
 
-    let action = if config.dry_run { "dry_run" } else { "blocked" };
+    // 3. When oauthOnly is enabled, classify the selected account via `host.auth.get_runtime`
+    //    (binary payload RPC) so OpenAI API Key accounts are never mistakenly restricted.
+    if config.oauth_only {
+        let classification = accounts
+            .classify(
+                &call.host,
+                TARGET_PROVIDER_OPENAI,
+                call.request.head.account_id.as_deref(),
+            )
+            .await;
+
+        match classification {
+            AccountClassification::OpenAiOAuth => {
+                store.record_account_lookup_ok();
+            }
+            AccountClassification::OpenAiApiKey | AccountClassification::Other => {
+                store.record_account_lookup_ok();
+                return call.next.run(call.request).await;
+            }
+            AccountClassification::Unknown => {
+                store.record_account_lookup_fail();
+                store.record_unknown_account();
+                if config.log_rejections {
+                    emit_host_log(
+                        &call.host,
+                        store,
+                        "codex_client_guard.account_unknown",
+                        &call,
+                        "account_classification_unknown",
+                        "",
+                    )
+                    .await;
+                }
+                match config.unknown_account_policy {
+                    FallbackPolicy::AllowAndWarn => return call.next.run(call.request).await,
+                    FallbackPolicy::Block => {
+                        if config.dry_run {
+                            return call.next.run(call.request).await;
+                        }
+                        return Err(PluginFault::new(
+                            ErrorCode::Rejected,
+                            "Codex client guard: account type unavailable",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Read client original headers from `call.context.request.headers` (captured at HTTP/WS entry).
+    //    Note: `call.request.head.headers` is empty at `attempt` stage and MUST NOT be used here.
+    let original_headers = match call.context.request.as_deref() {
+        Some(req_ctx) => req_ctx.headers.as_slice(),
+        None => {
+            if call.request.head.transport == MiddlewareTransport::Internal {
+                return call.next.run(call.request).await;
+            }
+            store.record_missing_context();
+            if config.log_rejections {
+                emit_host_log(
+                    &call.host,
+                    store,
+                    "codex_client_guard.missing_context",
+                    &call,
+                    "missing_request_context",
+                    "",
+                )
+                .await;
+            }
+            match config.missing_context_policy {
+                FallbackPolicy::AllowAndWarn => return call.next.run(call.request).await,
+                FallbackPolicy::Block => {
+                    if config.dry_run {
+                        return call.next.run(call.request).await;
+                    }
+                    return Err(PluginFault::new(
+                        ErrorCode::Rejected,
+                        "Codex client guard: missing original request headers",
+                    ));
+                }
+            }
+        }
+    };
+
+    let rules_snapshot = store.get_rules(&call.host).await;
+    let signals = HeaderSignals::from_middleware_headers(original_headers);
+    let result = evaluate(
+        signals,
+        &call.request.head.endpoint,
+        config,
+        &rules_snapshot.rules,
+    );
+
+    if result.allowed {
+        store.record_allowed_fast();
+        return call.next.run(call.request).await;
+    }
+
+    let action = if config.dry_run {
+        AuditAction::DryRun
+    } else {
+        AuditAction::Blocked
+    };
     let transport_label = transport_name(call.request.head.transport);
 
     let event = AuditEvent {
         timestamp_ms: now_ms(),
-        action: action.to_owned(),
+        action,
         reason: result.reason.to_owned(),
         category: result.category.as_str().to_owned(),
         client_key_id: truncate_utf8(&call.request.head.client_key_id, 128),
@@ -95,6 +176,7 @@ pub async fn handle_attempt(
     if config.log_rejections {
         emit_host_log(
             &call.host,
+            store,
             if config.dry_run {
                 "codex_client_guard.dry_run"
             } else {
@@ -111,11 +193,11 @@ pub async fn handle_attempt(
         return call.next.run(call.request).await;
     }
 
-    Ok(build_rejection_response(
-        &call.request.head.protocol,
-        config.reject_status,
-        &config.reject_message,
-        result.reason,
+    // Native CPR attempt-stage policy denial:
+    // ErrorCode::Rejected -> ProviderErrorKind::RequestPolicyDenied -> HTTP 403 / WS status 403.
+    Err(PluginFault::new(
+        ErrorCode::Rejected,
+        format!("Codex client required ({})", result.reason),
     ))
 }
 
@@ -130,6 +212,7 @@ fn transport_name(transport: MiddlewareTransport) -> &'static str {
 
 async fn emit_host_log(
     host: &HostClient,
+    store: &GuardStore,
     event_name: &str,
     call: &RequestCall,
     reason: &str,
@@ -149,10 +232,15 @@ async fn emit_host_log(
     if let Some(provider) = &call.request.head.provider {
         fields.insert("provider".to_owned(), json!(provider));
     }
+    if let Some(account_id) = &call.request.head.account_id {
+        fields.insert("accountId".to_owned(), json!(account_id));
+    }
     if let Some(model) = &call.request.head.model {
         fields.insert("model".to_owned(), json!(model));
     }
-    fields.insert("userAgent".to_owned(), json!(sanitized_ua));
+    if !sanitized_ua.is_empty() {
+        fields.insert("userAgent".to_owned(), json!(sanitized_ua));
+    }
 
     let req = LogRequest {
         event: event_name.to_owned(),
@@ -160,6 +248,17 @@ async fn emit_host_log(
         fields,
     };
     if let Ok(params) = serde_json::to_value(&req) {
-        let _ = host.call(LOG, params, Vec::new()).await;
+        match host.call(LOG, params, Vec::new()).await {
+            Ok(reply) => {
+                if let Ok(res) = serde_json::from_value::<LogResult>(reply.result)
+                    && !res.recorded
+                {
+                    store.record_log_dropped();
+                }
+            }
+            Err(_) => {
+                store.record_log_dropped();
+            }
+        }
     }
 }

@@ -4,85 +4,129 @@ use std::{
 };
 
 use gateway_plugin_sdk::{
-    call::host::{AUTH_LIST, AuthListRequest, AuthListResult},
+    call::host::{AUTH_GET_RUNTIME, AuthGetRequest, AuthRuntimeAccount},
     client::HostClient,
 };
+use serde::Serialize;
 use tokio::sync::RwLock;
 
-const CACHE_TTL: Duration = Duration::from_secs(60);
+use crate::config::TARGET_PROVIDER_OPENAI;
 
-struct ProviderCache {
-    fetched_at: Instant,
-    kinds: HashMap<String, String>,
+const CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_CACHE_ENTRIES: usize = 1024;
+const AUTH_KIND_OAUTH: &str = "oauth";
+const AUTH_KIND_API_KEY: &str = "api_key";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountClassification {
+    OpenAiOAuth,
+    OpenAiApiKey,
+    Other,
+    Unknown,
 }
 
-/// Lightweight per-provider cache mapping `account_id -> authentication_kind`
-/// so `oauthOnly` checks avoid per-request host RPC overhead.
+struct CachedAccount {
+    fetched_at: Instant,
+    classification: AccountClassification,
+}
+
+/// Short-TTL per-account cache backed by `host.auth.get_runtime` (binary payload RPC).
+/// Never caches `Unknown` so transient host errors recover immediately.
 #[derive(Default)]
 pub struct AccountKindCache {
-    by_provider: RwLock<HashMap<String, ProviderCache>>,
+    entries: RwLock<HashMap<String, CachedAccount>>,
 }
 
 impl AccountKindCache {
-    /// Returns `Some(true)` if the account is confirmed OAuth, `Some(false)` if confirmed non-OAuth,
-    /// or `None` if account metadata could not be resolved.
-    pub async fn is_oauth(
+    pub async fn classify(
         &self,
         host: &HostClient,
-        provider_id: &str,
-        account_id: &str,
-    ) -> Option<bool> {
-        let provider_key = provider_id.to_ascii_lowercase();
+        expected_provider: &str,
+        account_id: Option<&str>,
+    ) -> AccountClassification {
+        let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else {
+            return AccountClassification::Unknown;
+        };
+
         {
-            let guard = self.by_provider.read().await;
-            if let Some(entry) = guard.get(&provider_key)
+            let guard = self.entries.read().await;
+            if let Some(entry) = guard.get(account_id)
                 && entry.fetched_at.elapsed() < CACHE_TTL
-                && let Some(kind) = entry.kinds.get(account_id)
             {
-                return Some(kind.eq_ignore_ascii_case("oauth"));
+                return entry.classification;
             }
         }
 
-        let refreshed = fetch_provider_account_kinds(host, provider_id).await?;
-        let is_oauth = refreshed
-            .get(account_id)
-            .map(|kind| kind.eq_ignore_ascii_case("oauth"));
-        let mut guard = self.by_provider.write().await;
-        guard.insert(
-            provider_key,
-            ProviderCache {
-                fetched_at: Instant::now(),
-                kinds: refreshed,
-            },
-        );
-        is_oauth
+        let Some(account) = fetch_runtime_account(host, account_id).await else {
+            return AccountClassification::Unknown;
+        };
+
+        // Verify identity consistency between selected account and host runtime projection.
+        if account.account_id != account_id
+            || !account.provider_id.eq_ignore_ascii_case(expected_provider)
+        {
+            return AccountClassification::Unknown;
+        }
+
+        let classification = classify_runtime_account(&account);
+        if classification != AccountClassification::Unknown {
+            let mut guard = self.entries.write().await;
+            if guard.len() >= MAX_CACHE_ENTRIES {
+                guard.retain(|_, v| v.fetched_at.elapsed() < CACHE_TTL);
+                if guard.len() >= MAX_CACHE_ENTRIES {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                account_id.to_owned(),
+                CachedAccount {
+                    fetched_at: Instant::now(),
+                    classification,
+                },
+            );
+        }
+
+        classification
     }
 }
 
-async fn fetch_provider_account_kinds(
-    host: &HostClient,
-    provider_id: &str,
-) -> Option<HashMap<String, String>> {
-    let mut map = HashMap::new();
-    let mut cursor: Option<String> = None;
-
-    for _ in 0..20 {
-        let req = AuthListRequest {
-            provider_id: Some(provider_id.to_owned()),
-            cursor: cursor.take(),
-            limit: 200,
-        };
-        let params = serde_json::to_value(&req).ok()?;
-        let reply = host.call(AUTH_LIST, params, Vec::new()).await.ok()?;
-        let page: AuthListResult = serde_json::from_value(reply.result).ok()?;
-        for account in page.accounts {
-            map.insert(account.account_id, account.authentication_kind);
-        }
-        if page.next_cursor.is_none() {
-            break;
-        }
-        cursor = page.next_cursor;
+#[must_use]
+pub fn classify_runtime_account(account: &AuthRuntimeAccount) -> AccountClassification {
+    if !account
+        .provider_id
+        .eq_ignore_ascii_case(TARGET_PROVIDER_OPENAI)
+    {
+        return AccountClassification::Other;
     }
+    if account
+        .authentication_kind
+        .eq_ignore_ascii_case(AUTH_KIND_OAUTH)
+    {
+        AccountClassification::OpenAiOAuth
+    } else if account
+        .authentication_kind
+        .eq_ignore_ascii_case(AUTH_KIND_API_KEY)
+    {
+        AccountClassification::OpenAiApiKey
+    } else {
+        AccountClassification::Unknown
+    }
+}
 
-    Some(map)
+/// Calls `host.auth.get_runtime` strictly following CPR Runtime's binary payload protocol:
+/// `params` MUST be `{}` and both request & response JSON travel in binary `payload`.
+async fn fetch_runtime_account(host: &HostClient, account_id: &str) -> Option<AuthRuntimeAccount> {
+    let request = AuthGetRequest {
+        account_id: account_id.to_owned(),
+    };
+    let payload = serde_json::to_vec(&request).ok()?;
+    let reply = host
+        .call(AUTH_GET_RUNTIME, serde_json::json!({}), payload)
+        .await
+        .ok()?;
+    if reply.result != serde_json::json!({}) {
+        return None;
+    }
+    serde_json::from_slice::<AuthRuntimeAccount>(&reply.payload).ok()
 }

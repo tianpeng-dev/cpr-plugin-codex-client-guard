@@ -1,27 +1,48 @@
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_REJECT_MESSAGE: &str =
-    "Only official Codex clients are allowed on this channel.";
+pub const TARGET_PROVIDER_OPENAI: &str = "openai";
+pub const MAX_RULE_ITEMS: usize = 64;
+pub const MAX_RULE_LENGTH: usize = 128;
+pub const MIN_ALLOW_PREFIX_LENGTH: usize = 4;
+pub const MIN_BLOCK_PREFIX_LENGTH: usize = 2;
+
+const DISALLOWED_BROAD_ALLOW_PREFIXES: &[&str] = &[
+    "codex",
+    "codex ",
+    "mozilla",
+    "mozilla/",
+    "http",
+    "curl",
+    "python",
+    "openai",
+];
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackPolicy {
+    #[default]
+    AllowAndWarn,
+    Block,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct GuardConfig {
     pub enabled: bool,
     pub dry_run: bool,
-    pub target_providers: Vec<String>,
     pub oauth_only: bool,
+    pub unknown_account_policy: FallbackPolicy,
+    pub missing_context_policy: FallbackPolicy,
     pub allow_desktop: bool,
     pub allow_cli: bool,
     pub allow_ide: bool,
     pub allow_sdk: bool,
     pub allow_remote: bool,
     pub strict_mode: bool,
+    pub allow_remote_without_version: bool,
     pub block_chat_completions: bool,
-    pub allow_catalog_queries: bool,
     pub extra_allowed_ua_prefixes: Vec<String>,
     pub blocked_ua_prefixes: Vec<String>,
-    pub reject_status: u16,
-    pub reject_message: String,
     pub log_rejections: bool,
 }
 
@@ -30,120 +51,115 @@ impl Default for GuardConfig {
         Self {
             enabled: true,
             dry_run: false,
-            target_providers: vec!["openai".to_owned()],
             oauth_only: true,
+            unknown_account_policy: FallbackPolicy::AllowAndWarn,
+            missing_context_policy: FallbackPolicy::AllowAndWarn,
             allow_desktop: true,
             allow_cli: true,
             allow_ide: true,
             allow_sdk: false,
             allow_remote: true,
             strict_mode: false,
+            allow_remote_without_version: false,
             block_chat_completions: false,
-            allow_catalog_queries: true,
             extra_allowed_ua_prefixes: Vec::new(),
             blocked_ua_prefixes: Vec::new(),
-            reject_status: 403,
-            reject_message: DEFAULT_REJECT_MESSAGE.to_owned(),
             log_rejections: true,
         }
     }
 }
 
 impl GuardConfig {
-    /// Parse configuration delivered by the host during handshake, normalizing edge values.
-    pub fn from_value(value: &serde_json::Value) -> Result<Self, serde_json::Error> {
+    /// Parse and validate configuration delivered by the host during handshake.
+    pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
         let mut config: Self = if value.is_null() {
             Self::default()
         } else {
-            serde_json::from_value(value.clone())?
+            serde_json::from_value(value.clone())
+                .map_err(|err| format!("invalid plugin configuration: {err}"))?
         };
-        config.normalize();
+        config.extra_allowed_ua_prefixes =
+            validate_allow_prefixes(&config.extra_allowed_ua_prefixes)?;
+        config.blocked_ua_prefixes = validate_block_prefixes(&config.blocked_ua_prefixes)?;
         Ok(config)
     }
 
-    pub fn normalize(&mut self) {
-        self.target_providers = normalize_list(&self.target_providers, 16, 64, true);
-        self.extra_allowed_ua_prefixes =
-            normalize_list(&self.extra_allowed_ua_prefixes, 64, 128, false);
-        self.blocked_ua_prefixes = normalize_list(&self.blocked_ua_prefixes, 64, 128, false);
-        if self.reject_status != 400 && self.reject_status != 403 {
-            self.reject_status = 403;
-        }
-        let trimmed = self.reject_message.trim();
-        if trimmed.is_empty() {
-            self.reject_message = DEFAULT_REJECT_MESSAGE.to_owned();
-        } else if trimmed.len() > 512 {
-            self.reject_message = truncate_utf8(trimmed, 512);
-        } else if trimmed.len() != self.reject_message.len() {
-            self.reject_message = trimmed.to_owned();
-        }
-    }
-
     #[must_use]
-    pub fn matches_provider(&self, provider: Option<&str>) -> bool {
-        if self.target_providers.is_empty() {
-            return true;
-        }
-        let Some(provider) = provider else {
-            return false;
-        };
-        self.target_providers
-            .iter()
-            .any(|target| target.eq_ignore_ascii_case(provider))
+    pub fn is_protected_provider(provider: Option<&str>) -> bool {
+        provider.is_some_and(|p| p.eq_ignore_ascii_case(TARGET_PROVIDER_OPENAI))
     }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DynamicRules {
     pub extra_allowed_ua_prefixes: Vec<String>,
     pub extra_blocked_ua_prefixes: Vec<String>,
 }
 
 impl DynamicRules {
-    pub fn normalize(&mut self) {
-        self.extra_allowed_ua_prefixes =
-            normalize_list(&self.extra_allowed_ua_prefixes, 64, 128, false);
-        self.extra_blocked_ua_prefixes =
-            normalize_list(&self.extra_blocked_ua_prefixes, 64, 128, false);
+    pub fn validate_and_dedup(self) -> Result<Self, String> {
+        Ok(Self {
+            extra_allowed_ua_prefixes: validate_allow_prefixes(&self.extra_allowed_ua_prefixes)?,
+            extra_blocked_ua_prefixes: validate_block_prefixes(&self.extra_blocked_ua_prefixes)?,
+        })
     }
 }
 
-pub fn normalize_list(
+pub fn validate_allow_prefixes(items: &[String]) -> Result<Vec<String>, String> {
+    validate_prefix_list(items, MIN_ALLOW_PREFIX_LENGTH, true)
+}
+
+pub fn validate_block_prefixes(items: &[String]) -> Result<Vec<String>, String> {
+    validate_prefix_list(items, MIN_BLOCK_PREFIX_LENGTH, false)
+}
+
+fn validate_prefix_list(
     items: &[String],
-    max_items: usize,
-    max_len: usize,
-    lowercase: bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
+    min_len: usize,
+    reject_broad_allow: bool,
+) -> Result<Vec<String>, String> {
+    if items.len() > MAX_RULE_ITEMS {
+        return Err(format!("规则数量超过上限（最多 {MAX_RULE_ITEMS} 条）"));
+    }
+    let mut out: Vec<String> = Vec::with_capacity(items.len());
     for raw in items {
-        let cleaned = raw.trim();
-        if cleaned.is_empty() || cleaned.chars().any(char::is_control) {
-            continue;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("规则前缀不能为空白".to_owned());
         }
-        let bounded = if cleaned.len() > max_len {
-            truncate_utf8(cleaned, max_len)
-        } else {
-            cleaned.to_owned()
-        };
-        let value = if lowercase {
-            bounded.to_ascii_lowercase()
-        } else {
-            bounded
-        };
-        if !out
-            .iter()
-            .any(|existing: &String| existing.eq_ignore_ascii_case(&value))
-        {
-            out.push(value);
-            if out.len() >= max_items {
-                break;
+        if trimmed.chars().any(char::is_control) {
+            return Err("规则前缀不能包含控制字符".to_owned());
+        }
+        if trimmed.len() < min_len {
+            return Err(format!(
+                "规则前缀「{trimmed}」过短，至少需要 {min_len} 个字节"
+            ));
+        }
+        if trimmed.len() > MAX_RULE_LENGTH {
+            return Err(format!(
+                "单条规则前缀超过最大长度（最多 {MAX_RULE_LENGTH} 字节）"
+            ));
+        }
+        if reject_broad_allow {
+            let lower = trimmed.to_ascii_lowercase();
+            if DISALLOWED_BROAD_ALLOW_PREFIXES.contains(&lower.as_str()) {
+                return Err(format!(
+                    "白名单前缀「{trimmed}」过于宽泛，请填写更具体的产品前缀（例如 Codex Desktop/）"
+                ));
             }
         }
+        if !out
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_owned());
+        }
     }
-    out
+    Ok(out)
 }
 
+#[must_use]
 pub fn truncate_utf8(input: &str, max_bytes: usize) -> String {
     if input.len() <= max_bytes {
         return input.to_owned();

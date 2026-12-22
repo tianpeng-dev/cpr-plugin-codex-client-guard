@@ -14,16 +14,17 @@
       <section class="toolbar">
         <div class="mode-badges">
           <span id="status-badge" class="badge badge-neutral">加载中…</span>
-          <span id="scope-badge" class="badge badge-muted">attempt · 零正文拷贝</span>
+          <span id="health-badge" class="badge badge-muted">运行检查中…</span>
+          <span class="badge badge-muted">attempt · 零正文拷贝 · 原生 403</span>
         </div>
         <div class="toolbar-actions">
-          <button type="button" id="btn-refresh" class="btn btn-secondary">刷新数据</button>
+          <button type="button" id="btn-refresh" class="btn btn-secondary">刷新统计与日志</button>
         </div>
       </section>
 
       <section class="stats-grid" aria-label="统计概览">
         <article class="card stat-card">
-          <div class="stat-label">累计检查</div>
+          <div class="stat-label">受检 Attempt 次数</div>
           <div id="stat-checked" class="stat-value">0</div>
         </article>
         <article class="card stat-card">
@@ -31,7 +32,7 @@
           <div id="stat-allowed" class="stat-value stat-ok">0</div>
         </article>
         <article class="card stat-card">
-          <div class="stat-label">已拦截</div>
+          <div class="stat-label">已拦截（HTTP 403）</div>
           <div id="stat-blocked" class="stat-value stat-danger">0</div>
         </article>
         <article class="card stat-card">
@@ -40,14 +41,26 @@
         </article>
       </section>
 
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2>当前生效策略</h2>
-            <p class="muted">核心开关与 Client Key / 分组作用域请在宿主「插件详情 → 设置 / 高级设置」中调整。</p>
+      <section class="two-col">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>当前生效策略</h2>
+              <p class="muted">核心开关与 Client Key / 分组 / OpenAI 绑定请在宿主「插件详情 → 设置 / 高级设置」中调整。</p>
+            </div>
           </div>
-        </div>
-        <div id="policy-tags" class="tag-list"></div>
+          <div id="policy-tags" class="tag-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>运行健康指标</h2>
+              <p class="muted">反映入口原始头快照、账号运行投影 RPC 与状态持久化真实状态。</p>
+            </div>
+          </div>
+          <div id="health-tags" class="tag-list"></div>
+        </article>
       </section>
 
       <section class="two-col">
@@ -55,20 +68,46 @@
           <div class="card-header">
             <div>
               <h2>在线规则模拟器</h2>
-              <p class="muted">输入任意请求头与端点，验证当前策略与动态白黑名单的判定结果。</p>
+              <p class="muted">完整模拟 Provider、账号类型、操作类型、请求头与动态规则的真实判定结果。</p>
             </div>
           </div>
           <div class="preset-row">
+            <button type="button" class="btn-chip" data-preset="desktop_win">Windows Desktop</button>
             <button type="button" class="btn-chip" data-preset="cli">Codex CLI</button>
-            <button type="button" class="btn-chip" data-preset="desktop">Codex Desktop</button>
+            <button type="button" class="btn-chip" data-preset="tui_desktop">TUI 共享 Desktop</button>
+            <button type="button" class="btn-chip" data-preset="remote">Remote 客户端</button>
             <button type="button" class="btn-chip" data-preset="sdk">Codex SDK</button>
             <button type="button" class="btn-chip" data-preset="spoof">裸 UA 伪造</button>
             <button type="button" class="btn-chip" data-preset="curl">普通 curl</button>
           </div>
           <form id="sim-form" class="form-stack">
+            <div class="field-row-3">
+              <label class="field">
+                <span>Provider</span>
+                <select id="sim-provider">
+                  <option value="openai">openai</option>
+                  <option value="antigravity">antigravity</option>
+                  <option value="xai">xai</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>账号认证类型</span>
+                <select id="sim-account-kind">
+                  <option value="oauth">oauth (Codex 订阅号)</option>
+                  <option value="api_key">api_key (普通上游)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>操作类型</span>
+                <select id="sim-operation">
+                  <option value="generate">generate (模型推理)</option>
+                  <option value="query">query (目录/只读)</option>
+                </select>
+              </label>
+            </div>
             <label class="field">
               <span>User-Agent</span>
-              <input id="sim-ua" type="text" placeholder="例如：codex_cli_rs/0.144.1 (macOS)" />
+              <input id="sim-ua" type="text" placeholder="例如：Codex Desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1215.61830)" />
             </label>
             <div class="field-row">
               <label class="field">
@@ -77,13 +116,13 @@
               </label>
               <label class="field">
                 <span>version（可选）</span>
-                <input id="sim-version" type="text" placeholder="例如：1.8.2" />
+                <input id="sim-version" type="text" placeholder="例如：26.1215.61830" />
               </label>
             </div>
             <div class="field-row">
               <label class="field">
                 <span>x-client-name（可选）</span>
-                <input id="sim-xclient" type="text" placeholder="例如：chatgpt_remote" />
+                <input id="sim-xclient" type="text" placeholder="例如：codex_chatgpt_ios_remote" />
               </label>
               <label class="field">
                 <span>端点</span>
@@ -105,20 +144,23 @@
           <div class="card-header">
             <div>
               <h2>动态 UA 白 / 黑名单</h2>
-              <p class="muted">每行一个前缀（大小写不敏感），保存后立即生效，无需重启插件。黑名单优先于白名单和官方客户端规则。</p>
+              <p class="muted">每行一个前缀（大小写不敏感）。支持乐观锁版本校验（409 防并发覆盖），刷新日志不会清空未保存草稿。</p>
             </div>
+            <button type="button" id="btn-reload-rules" class="btn btn-secondary btn-sm">重载规则</button>
           </div>
+          <div id="rules-meta" class="muted meta-line">版本：未加载</div>
           <form id="rules-form" class="form-stack">
             <label class="field">
-              <span>动态放行前缀（白名单）</span>
+              <span>动态放行前缀（白名单，至少 4 字节，不可填泛化词 codex）</span>
               <textarea id="rules-allow" rows="5" placeholder="每行一个 UA 前缀，例如：&#10;MyTrustedClient/"></textarea>
             </label>
             <label class="field">
-              <span>动态禁止前缀（黑名单）</span>
+              <span>动态禁止前缀（黑名单，优先级最高，至少 2 字节）</span>
               <textarea id="rules-block" rows="5" placeholder="每行一个 UA 前缀，例如：&#10;python-requests/"></textarea>
             </label>
             <div class="form-actions">
-              <button type="submit" id="btn-save-rules" class="btn btn-primary">保存动态规则</button>
+              <button type="submit" id="btn-save-rules" class="btn btn-primary" disabled>保存动态规则</button>
+              <button type="button" id="btn-discard-rules" class="btn btn-secondary" hidden>放弃未保存草稿</button>
               <span id="rules-hint" class="muted"></span>
             </div>
           </form>
@@ -129,7 +171,7 @@
         <div class="card-header">
           <div>
             <h2>近期拦截 / 影子审计明细</h2>
-            <p class="muted">最多保留最近 100 条非放行记录（不含密钥与请求正文）。</p>
+            <p class="muted">最多保留最近 100 条非放行记录（不含密钥与请求正文）。点击「填入白名单」仅追加到右侧草稿，需人工核对后保存。</p>
           </div>
           <button type="button" id="btn-clear-audit" class="btn btn-danger-outline">清空记录</button>
         </div>
@@ -140,7 +182,7 @@
                 <th>时间</th>
                 <th>动作</th>
                 <th>原因</th>
-                <th>Client Key</th>
+                <th>Client Key / 账号</th>
                 <th>模型 / 端点</th>
                 <th>User-Agent</th>
                 <th>操作</th>

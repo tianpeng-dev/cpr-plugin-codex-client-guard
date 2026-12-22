@@ -11,25 +11,67 @@
     sdk_client_disabled: "已禁用 Codex SDK / Exec",
     remote_client_disabled: "已禁用远程客户端",
     strict_version_required: "严格模式：缺少合法 SemVer 版本号",
+    conflicting_client_identity: "多个客户端身份头冲突",
+    invalid_header_encoding: "请求头编码或控制字符非法",
     header_too_long: "请求头长度超限",
   };
 
+  const BROAD_PREFIXES = new Set([
+    "codex",
+    "codex ",
+    "mozilla",
+    "mozilla/",
+    "http",
+    "curl",
+    "python",
+    "openai",
+  ]);
+
   const PRESETS = {
-    cli: {
-      ua: "codex_cli_rs/0.144.1 (Mac OS 15.3.0; arm64)",
-      originator: "codex_cli_rs",
-      version: "0.144.1",
+    desktop_win: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
+      ua: "Codex Desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1215.61830)",
+      originator: "Codex Desktop",
+      version: "26.1215.61830",
       xclient: "",
       endpoint: "/v1/responses",
     },
-    desktop: {
-      ua: "Codex Desktop/1.8.2 (macOS)",
+    cli: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
+      ua: "codex_cli_rs/0.179.0 (Mac OS 15.3.0; arm64)",
+      originator: "codex_cli_rs",
+      version: "0.179.0",
+      xclient: "",
+      endpoint: "/v1/responses",
+    },
+    tui_desktop: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
+      ua: "Codex Desktop/0.179.0 (Mac OS 15.3.0; arm64) iTerm.app (codex-tui; 0.179.0)",
       originator: "Codex Desktop",
-      version: "1.8.2",
+      version: "0.179.0",
+      xclient: "",
+      endpoint: "/v1/responses",
+    },
+    remote: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
+      ua: "Codex Desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (codex_chatgpt_ios_remote; 1.2.0)",
+      originator: "Codex Desktop",
+      version: "",
       xclient: "",
       endpoint: "/v1/responses",
     },
     sdk: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
       ua: "codex_sdk_ts/0.2.1",
       originator: "",
       version: "",
@@ -37,6 +79,9 @@
       endpoint: "/v1/responses",
     },
     spoof: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
       ua: "codex_cli_rs",
       originator: "",
       version: "",
@@ -44,6 +89,9 @@
       endpoint: "/v1/responses",
     },
     curl: {
+      provider: "openai",
+      accountKind: "oauth",
+      operation: "generate",
       ua: "curl/8.7.1",
       originator: "",
       version: "",
@@ -52,10 +100,15 @@
     },
   };
 
-  let currentRules = {
+  let serverRules = {
     extraAllowedUaPrefixes: [],
     extraBlockedUaPrefixes: [],
   };
+  let rulesVersion = null;
+  let rulesLoadState = "uninitialized";
+  let rulesLoaded = false;
+  let rulesDirty = false;
+  let overviewSeq = 0;
 
   function getHost() {
     const host = window.codexProxyPlugin;
@@ -65,8 +118,12 @@
     return host;
   }
 
-  function applyTheme(theme) {
-    document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+  function applyTheme(raw) {
+    const value =
+      raw && typeof raw === "object" && typeof raw.theme === "string"
+        ? raw.theme
+        : raw;
+    document.documentElement.dataset.theme = value === "dark" ? "dark" : "light";
   }
 
   function showBanner(type, message) {
@@ -103,7 +160,9 @@
         parsed && parsed.error && parsed.error.message
           ? parsed.error.message
           : "请求失败（HTTP " + reply.status + "）";
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = reply.status;
+      throw err;
     }
     return parsed;
   }
@@ -117,20 +176,144 @@
     }
   }
 
-  function makeTag(text) {
+  function makeTag(text, variant) {
     const span = document.createElement("span");
-    span.className = "tag";
+    span.className = variant ? "tag tag-" + variant : "tag";
     span.textContent = text;
     return span;
   }
 
-  function renderOverview(data) {
+  function updateRulesControls() {
+    const saveBtn = document.getElementById("btn-save-rules");
+    const discardBtn = document.getElementById("btn-discard-rules");
+    const meta = document.getElementById("rules-meta");
+    const hint = document.getElementById("rules-hint");
+
+    const canSave = rulesLoaded && rulesLoadState !== "failed";
+    saveBtn.disabled = !canSave;
+    discardBtn.hidden = !rulesDirty;
+
+    const verLabel = rulesVersion === null ? "未创建（首次保存创建）" : "v" + rulesVersion;
+    const stateLabel =
+      rulesLoadState === "ready"
+        ? "正常"
+        : rulesLoadState === "stale"
+          ? "已过期（使用上次缓存）"
+          : rulesLoadState === "failed"
+            ? "加载失败"
+            : "未加载";
+    meta.textContent =
+      "当前规则版本：" +
+      verLabel +
+      " ｜ 状态：" +
+      stateLabel +
+      (rulesDirty ? " ｜ 有未保存草稿" : "");
+    if (!rulesDirty && hint.textContent === "有未保存更改") {
+      hint.textContent = "";
+    }
+  }
+
+  function syncRulesEditorFromServer(force) {
+    if (rulesDirty && !force) {
+      updateRulesControls();
+      return;
+    }
+    document.getElementById("rules-allow").value = (
+      serverRules.extraAllowedUaPrefixes || []
+    ).join("\n");
+    document.getElementById("rules-block").value = (
+      serverRules.extraBlockedUaPrefixes || []
+    ).join("\n");
+    rulesDirty = false;
+    updateRulesControls();
+  }
+
+  function renderHealth(health) {
+    const h = health || {};
+    const healthBadge = document.getElementById("health-badge");
+    const hasWarn =
+      h.rulesLoadState === "failed" ||
+      h.rulesLoadState === "stale" ||
+      (h.accountLookupFail || 0) > 0 ||
+      (h.missingContextCount || 0) > 0 ||
+      (h.auditWriteFailures || 0) > 0;
+
+    if (h.rulesLoadState === "failed") {
+      healthBadge.className = "badge badge-danger";
+      healthBadge.textContent = "健康告警：动态规则加载失败";
+    } else if (hasWarn) {
+      healthBadge.className = "badge badge-warn";
+      healthBadge.textContent = "健康告警：存在异常计数";
+    } else {
+      healthBadge.className = "badge badge-ok";
+      healthBadge.textContent = "运行健康正常";
+    }
+
+    const tags = document.getElementById("health-tags");
+    tags.replaceChildren();
+    tags.appendChild(
+      makeTag(
+        "动态规则状态: " + (h.rulesLoadState || "unknown"),
+        h.rulesLoadState === "failed"
+          ? "danger"
+          : h.rulesLoadState === "stale"
+            ? "warn"
+            : ""
+      )
+    );
+    tags.appendChild(
+      makeTag(
+        "账号查询成功/失败: " +
+          (h.accountLookupOk || 0) +
+          " / " +
+          (h.accountLookupFail || 0),
+        (h.accountLookupFail || 0) > 0 ? "warn" : ""
+      )
+    );
+    tags.appendChild(
+      makeTag(
+        "未知账号次数: " + (h.unknownAccountCount || 0),
+        (h.unknownAccountCount || 0) > 0 ? "warn" : ""
+      )
+    );
+    tags.appendChild(
+      makeTag(
+        "原始头快照缺失: " + (h.missingContextCount || 0),
+        (h.missingContextCount || 0) > 0 ? "warn" : ""
+      )
+    );
+    tags.appendChild(
+      makeTag(
+        "审计写入失败/合并跳过: " +
+          (h.auditWriteFailures || 0) +
+          " / " +
+          (h.auditDroppedPersists || 0),
+        (h.auditWriteFailures || 0) > 0 ? "warn" : ""
+      )
+    );
+    tags.appendChild(
+      makeTag(
+        "宿主日志丢弃: " + (h.logDroppedCount || 0),
+        (h.logDroppedCount || 0) > 0 ? "warn" : ""
+      )
+    );
+    tags.appendChild(
+      makeTag("最近审计落盘: " + formatTime(h.lastAuditPersistMs), "")
+    );
+  }
+
+  function renderAudit(audit) {
+    const a = audit || {};
+    document.getElementById("stat-checked").textContent = String(a.totalChecked || 0);
+    document.getElementById("stat-allowed").textContent = String(a.totalAllowed || 0);
+    document.getElementById("stat-blocked").textContent = String(a.totalBlocked || 0);
+    document.getElementById("stat-dryrun").textContent = String(a.totalDryRun || 0);
+    renderAuditTable(a.recent || []);
+  }
+
+  function renderOverview(data, options) {
+    const opts = options || {};
     const cfg = data.config || {};
-    const audit = data.audit || {};
-    currentRules = data.rules || {
-      extraAllowedUaPrefixes: [],
-      extraBlockedUaPrefixes: [],
-    };
 
     const statusBadge = document.getElementById("status-badge");
     if (!cfg.enabled) {
@@ -144,35 +327,37 @@
       statusBadge.textContent = "强制拦截已启用";
     }
 
-    document.getElementById("stat-checked").textContent = String(audit.totalChecked || 0);
-    document.getElementById("stat-allowed").textContent = String(audit.totalAllowed || 0);
-    document.getElementById("stat-blocked").textContent = String(audit.totalBlocked || 0);
-    document.getElementById("stat-dryrun").textContent = String(audit.totalDryRun || 0);
-
     const policyTags = document.getElementById("policy-tags");
     policyTags.replaceChildren();
-    const providers = (cfg.targetProviders || []).join(", ") || "全部";
-    policyTags.appendChild(makeTag("受保护渠道: " + providers));
-    policyTags.appendChild(makeTag(cfg.oauthOnly ? "仅限 OAuth 账号" : "全部账号类型"));
+    policyTags.appendChild(makeTag("受保护渠道: openai（固定）"));
+    policyTags.appendChild(makeTag(cfg.oauthOnly ? "仅限 OAuth 订阅号" : "OpenAI 全部账号"));
     policyTags.appendChild(makeTag("Desktop: " + (cfg.allowDesktop ? "放行" : "禁止")));
     policyTags.appendChild(makeTag("CLI/TUI: " + (cfg.allowCli ? "放行" : "禁止")));
     policyTags.appendChild(makeTag("IDE(VSCode): " + (cfg.allowIde ? "放行" : "禁止")));
     policyTags.appendChild(makeTag("SDK/Exec: " + (cfg.allowSdk ? "放行" : "禁止")));
     policyTags.appendChild(makeTag("Remote: " + (cfg.allowRemote ? "放行" : "禁止")));
-    policyTags.appendChild(makeTag("防伪造严格模式: " + (cfg.strictMode ? "开启" : "关闭")));
+    policyTags.appendChild(makeTag("严格版本校验: " + (cfg.strictMode ? "开启" : "关闭")));
     policyTags.appendChild(
       makeTag("/v1/chat/completions: " + (cfg.blockChatCompletions ? "禁止" : "按客户端判断"))
     );
-    policyTags.appendChild(makeTag("拒绝状态码: HTTP " + (cfg.rejectStatus || 403)));
+    policyTags.appendChild(makeTag("未知账号策略: " + (cfg.unknownAccountPolicy || "allow_and_warn")));
+    policyTags.appendChild(makeTag("拒绝动作: 宿主原生 HTTP 403 policy_denied"));
 
-    document.getElementById("rules-allow").value = (
-      currentRules.extraAllowedUaPrefixes || []
-    ).join("\n");
-    document.getElementById("rules-block").value = (
-      currentRules.extraBlockedUaPrefixes || []
-    ).join("\n");
+    serverRules = data.rules || {
+      extraAllowedUaPrefixes: [],
+      extraBlockedUaPrefixes: [],
+    };
+    rulesVersion = data.rulesVersion === undefined ? null : data.rulesVersion;
+    rulesLoadState = data.rulesLoadState || "ready";
+    rulesLoaded = true;
+    syncRulesEditorFromServer(Boolean(opts.forceSyncRules));
 
-    renderAuditTable(audit.recent || []);
+    renderAudit(data.audit);
+    renderHealth(data.health);
+
+    if (data.rulesLastError && !opts.preserveBanner) {
+      showBanner("warn", "动态规则状态异常：" + data.rulesLastError);
+    }
   }
 
   function renderAuditTable(items) {
@@ -210,7 +395,9 @@
 
       const tdKey = document.createElement("td");
       tdKey.className = "mono";
-      tdKey.textContent = item.clientKeyId || "—";
+      tdKey.textContent = item.accountId
+        ? (item.clientKeyId || "—") + " / " + item.accountId
+        : item.clientKeyId || "—";
       tr.appendChild(tdKey);
 
       const tdTarget = document.createElement("td");
@@ -228,13 +415,13 @@
       tr.appendChild(tdUa);
 
       const tdOp = document.createElement("td");
-      const uaPrefix = suggestPrefix(item.userAgent);
-      if (uaPrefix) {
+      const suggested = suggestSafePrefix(item.userAgent);
+      if (suggested) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "btn-inline";
-        btn.textContent = "加白名单";
-        btn.addEventListener("click", () => addAllowPrefix(uaPrefix));
+        btn.textContent = "填入白名单";
+        btn.addEventListener("click", () => stageAllowPrefix(suggested));
         tdOp.appendChild(btn);
       } else {
         tdOp.textContent = "—";
@@ -245,13 +432,29 @@
     }
   }
 
-  function suggestPrefix(ua) {
+  /**
+   * Extract a safe UA prefix (preserving product spaces before '/', e.g. "Codex Desktop/"),
+   * and refusing overly broad tokens such as bare "Codex" or "Mozilla/".
+   */
+  function suggestSafePrefix(ua) {
     if (!ua) return "";
     const trimmed = ua.trim();
     if (!trimmed) return "";
-    const firstToken = trimmed.split(/\s+/)[0] || trimmed;
-    const slash = firstToken.indexOf("/");
-    return slash > 0 ? firstToken.slice(0, slash + 1) : firstToken.slice(0, 48);
+    const slashIdx = trimmed.indexOf("/");
+    let candidate = "";
+    if (slashIdx > 0 && slashIdx <= 48) {
+      candidate = trimmed.slice(0, slashIdx + 1);
+    } else {
+      const parenIdx = trimmed.indexOf("(");
+      candidate = (parenIdx > 0 ? trimmed.slice(0, parenIdx) : trimmed)
+        .trim()
+        .slice(0, 48);
+    }
+    const lower = candidate.trim().toLowerCase();
+    if (lower.length < 4 || BROAD_PREFIXES.has(lower)) {
+      return "";
+    }
+    return candidate;
   }
 
   function parseLines(text) {
@@ -261,33 +464,34 @@
       .filter((s) => s.length > 0);
   }
 
-  async function addAllowPrefix(prefix) {
-    const existing = currentRules.extraAllowedUaPrefixes || [];
-    if (existing.some((x) => x.toLowerCase() === prefix.toLowerCase())) {
-      showBanner("success", "前缀已在白名单中：" + prefix);
+  function stageAllowPrefix(prefix) {
+    const textarea = document.getElementById("rules-allow");
+    const lines = parseLines(textarea.value);
+    if (lines.some((x) => x.toLowerCase() === prefix.toLowerCase())) {
+      showBanner("success", "该前缀已在白名单草稿中：" + prefix);
       return;
     }
-    try {
-      const res = await apiRequest("POST", "api/rules", {
-        extraAllowedUaPrefixes: [...existing, prefix],
-        extraBlockedUaPrefixes: currentRules.extraBlockedUaPrefixes || [],
-      });
-      currentRules = res.rules;
-      document.getElementById("rules-allow").value = (
-        currentRules.extraAllowedUaPrefixes || []
-      ).join("\n");
-      showBanner("success", "已加入动态白名单并立即生效：" + prefix);
-    } catch (err) {
-      showBanner("error", err.message || String(err));
-    }
+    lines.push(prefix);
+    textarea.value = lines.join("\n");
+    rulesDirty = true;
+    updateRulesControls();
+    document.getElementById("rules-hint").textContent = "有未保存更改";
+    showBanner("warn", "已将「" + prefix + "」填入白名单草稿，请核对后点击「保存动态规则」生效");
+    textarea.focus();
   }
 
-  async function loadOverview() {
-    showBanner("", "");
+  async function loadOverview(options) {
+    const opts = options || {};
+    const seq = ++overviewSeq;
+    if (!opts.preserveBanner) {
+      showBanner("", "");
+    }
     try {
       const data = await apiRequest("GET", "api/overview");
-      renderOverview(data);
+      if (seq !== overviewSeq) return;
+      renderOverview(data, opts);
     } catch (err) {
+      if (seq !== overviewSeq) return;
       showBanner("error", err.message || String(err));
     }
   }
@@ -302,15 +506,15 @@
 
     const line1 = document.createElement("div");
     const badge = document.createElement("span");
-    if (action === "allowed" || action === "bypassed_disabled") {
+    if (action === "allowed" || action.startsWith("bypassed_")) {
       badge.className = "badge badge-ok";
-      badge.textContent = action === "bypassed_disabled" ? "护盾已关闭（放行）" : "判定：放行";
+      badge.textContent = "判定：放行（" + (data.scopeReason || action) + "）";
     } else if (action === "dry_run") {
       badge.className = "badge badge-warn";
       badge.textContent = "判定：影子命中（记录但放行）";
     } else {
       badge.className = "badge badge-danger";
-      badge.textContent = "判定：拦截";
+      badge.textContent = "判定：拦截（HTTP 403 policy_denied）";
     }
     line1.appendChild(badge);
     box.appendChild(line1);
@@ -328,12 +532,51 @@
   }
 
   function bindEvents() {
-    document.getElementById("btn-refresh").addEventListener("click", loadOverview);
+    document.getElementById("btn-refresh").addEventListener("click", () => {
+      loadOverview({ preserveBanner: false, forceSyncRules: false });
+    });
+
+    const markDirty = () => {
+      rulesDirty = true;
+      document.getElementById("rules-hint").textContent = "有未保存更改";
+      updateRulesControls();
+    };
+    document.getElementById("rules-allow").addEventListener("input", markDirty);
+    document.getElementById("rules-block").addEventListener("input", markDirty);
+
+    document.getElementById("btn-discard-rules").addEventListener("click", () => {
+      syncRulesEditorFromServer(true);
+      document.getElementById("rules-hint").textContent = "已恢复为服务端版本";
+    });
+
+    document.getElementById("btn-reload-rules").addEventListener("click", async () => {
+      try {
+        const res = await apiRequest("POST", "api/rules/reload", {});
+        serverRules = res.rules || {
+          extraAllowedUaPrefixes: [],
+          extraBlockedUaPrefixes: [],
+        };
+        rulesVersion = res.rulesVersion === undefined ? null : res.rulesVersion;
+        rulesLoadState = res.rulesLoadState || "ready";
+        rulesLoaded = true;
+        syncRulesEditorFromServer(true);
+        if (res.rulesLastError) {
+          showBanner("warn", "重载完成但状态异常：" + res.rulesLastError);
+        } else {
+          showBanner("success", "已重新加载最新服务端规则");
+        }
+      } catch (err) {
+        showBanner("error", err.message || String(err));
+      }
+    });
 
     document.querySelectorAll(".btn-chip").forEach((btn) => {
       btn.addEventListener("click", () => {
         const preset = PRESETS[btn.dataset.preset];
         if (!preset) return;
+        document.getElementById("sim-provider").value = preset.provider;
+        document.getElementById("sim-account-kind").value = preset.accountKind;
+        document.getElementById("sim-operation").value = preset.operation;
         document.getElementById("sim-ua").value = preset.ua;
         document.getElementById("sim-originator").value = preset.originator;
         document.getElementById("sim-version").value = preset.version;
@@ -346,6 +589,9 @@
       e.preventDefault();
       try {
         const res = await apiRequest("POST", "api/simulate", {
+          provider: document.getElementById("sim-provider").value,
+          accountKind: document.getElementById("sim-account-kind").value,
+          operation: document.getElementById("sim-operation").value,
           userAgent: document.getElementById("sim-ua").value,
           originator: document.getElementById("sim-originator").value,
           version: document.getElementById("sim-version").value,
@@ -366,31 +612,32 @@
       hint.textContent = "保存中…";
       try {
         const res = await apiRequest("POST", "api/rules", {
+          expectedVersion: rulesVersion,
           extraAllowedUaPrefixes: parseLines(document.getElementById("rules-allow").value),
           extraBlockedUaPrefixes: parseLines(document.getElementById("rules-block").value),
         });
-        currentRules = res.rules;
-        document.getElementById("rules-allow").value = (
-          currentRules.extraAllowedUaPrefixes || []
-        ).join("\n");
-        document.getElementById("rules-block").value = (
-          currentRules.extraBlockedUaPrefixes || []
-        ).join("\n");
-        hint.textContent = "已保存并生效";
+        serverRules = res.rules;
+        rulesVersion = res.rulesVersion === undefined ? null : res.rulesVersion;
+        rulesLoadState = res.rulesLoadState || "ready";
+        syncRulesEditorFromServer(true);
+        hint.textContent = "已保存（v" + rulesVersion + "）";
         showBanner("success", "动态白黑名单已保存并实时生效");
       } catch (err) {
-        hint.textContent = "";
+        hint.textContent = err.status === 409 ? "版本冲突，草稿已保留" : "";
         showBanner("error", err.message || String(err));
       } finally {
-        btn.disabled = false;
+        updateRulesControls();
       }
     });
 
     document.getElementById("btn-clear-audit").addEventListener("click", async () => {
       try {
-        await apiRequest("POST", "api/audit/clear", {});
+        const res = await apiRequest("POST", "api/audit/clear", {});
+        renderAudit(res.audit);
+        if (res.health) {
+          renderHealth(res.health);
+        }
         showBanner("success", "审计记录已清空");
-        await loadOverview();
       } catch (err) {
         showBanner("error", err.message || String(err));
       }
@@ -402,13 +649,19 @@
       const host = getHost();
       applyTheme(host.theme);
       window.addEventListener("codex-proxy-themechange", (event) => {
-        applyTheme(event && event.detail ? event.detail : host.theme);
+        const nextTheme =
+          event && event.detail && typeof event.detail === "object"
+            ? event.detail.theme
+            : event && event.detail
+              ? event.detail
+              : host.theme;
+        applyTheme(nextTheme);
       });
     } catch (err) {
       showBanner("error", err.message || String(err));
       return;
     }
     bindEvents();
-    loadOverview();
+    loadOverview({ forceSyncRules: true });
   });
 })();

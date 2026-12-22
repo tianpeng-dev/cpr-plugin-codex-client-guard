@@ -1,9 +1,11 @@
 use gateway_plugin_sdk::call::middleware::MiddlewareHeader;
+use semver::Version;
 use serde::Serialize;
 
 use crate::config::{DynamicRules, GuardConfig, truncate_utf8};
 
 const MAX_HEADER_LENGTH: usize = 4096;
+const MAX_VERSION_LENGTH: usize = 64;
 const MAX_SANITISED_UA_BYTES: usize = 180;
 const MAX_SANITISED_ORIGINATOR_BYTES: usize = 120;
 
@@ -59,24 +61,95 @@ pub struct InspectionResult {
     pub sanitized_originator: Option<String>,
 }
 
+impl InspectionResult {
+    fn reject(
+        category: ClientCategory,
+        client_name: Option<String>,
+        version: Option<String>,
+        reason: &'static str,
+        sanitized_user_agent: String,
+        sanitized_originator: Option<String>,
+    ) -> Self {
+        Self {
+            allowed: false,
+            category,
+            client_name,
+            version,
+            reason,
+            sanitized_user_agent,
+            sanitized_originator,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderExtractionError {
+    TooLong,
+    InvalidEncoding,
+    DuplicateConflicting,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HeaderSignals<'a> {
     pub user_agent: Option<&'a str>,
     pub originator: Option<&'a str>,
     pub version: Option<&'a str>,
     pub x_client_name: Option<&'a str>,
+    pub extraction_error: Option<HeaderExtractionError>,
 }
 
 impl<'a> HeaderSignals<'a> {
+    /// Extract client identification signals strictly from raw entry headers.
+    /// Checks raw byte length BEFORE string allocation/sanitization.
     #[must_use]
     pub fn from_middleware_headers(headers: &'a [MiddlewareHeader]) -> Self {
-        Self {
-            user_agent: first_header_str(headers, "user-agent"),
-            originator: first_header_str(headers, "originator"),
-            version: first_header_str(headers, "version"),
-            x_client_name: first_header_str(headers, "x-client-name"),
+        let mut signals = Self::default();
+        for (target, slot) in [
+            ("user-agent", &mut signals.user_agent),
+            ("originator", &mut signals.originator),
+            ("version", &mut signals.version),
+            ("x-client-name", &mut signals.x_client_name),
+        ] {
+            match extract_single_header(headers, target) {
+                Ok(val) => *slot = val,
+                Err(err) => {
+                    if signals.extraction_error.is_none() {
+                        signals.extraction_error = Some(err);
+                    }
+                }
+            }
+        }
+        signals
+    }
+}
+
+fn extract_single_header<'a>(
+    headers: &'a [MiddlewareHeader],
+    target: &str,
+) -> Result<Option<&'a str>, HeaderExtractionError> {
+    let mut found: Option<&'a str> = None;
+    for header in headers {
+        if !header.name.eq_ignore_ascii_case(target) {
+            continue;
+        }
+        if header.value.len() > MAX_HEADER_LENGTH {
+            return Err(HeaderExtractionError::TooLong);
+        }
+        let value = std::str::from_utf8(&header.value)
+            .map_err(|_| HeaderExtractionError::InvalidEncoding)?;
+        let trimmed = value.trim();
+        if trimmed.bytes().any(|b| b.is_ascii_control()) {
+            return Err(HeaderExtractionError::InvalidEncoding);
+        }
+        if let Some(prev) = found {
+            if !prev.eq_ignore_ascii_case(trimmed) {
+                return Err(HeaderExtractionError::DuplicateConflicting);
+            }
+        } else if !trimmed.is_empty() {
+            found = Some(trimmed);
         }
     }
+    Ok(found)
 }
 
 /// Evaluate whether a request should be allowed based purely on headers & endpoint.
@@ -88,14 +161,11 @@ pub fn evaluate(
     config: &GuardConfig,
     dynamic_rules: &DynamicRules,
 ) -> InspectionResult {
-    let sanitized_ua = sanitize_text(signals.user_agent.unwrap_or(""), MAX_SANITISED_UA_BYTES);
-    let sanitized_originator = signals
-        .originator
-        .map(|v| sanitize_text(v, MAX_SANITISED_ORIGINATOR_BYTES))
-        .filter(|v| !v.is_empty());
-
-    // Reject oversized header values used to evade or abuse parsing.
-    if [
+    // 0. Raw length check before any allocation/sanitization.
+    if matches!(
+        signals.extraction_error,
+        Some(HeaderExtractionError::TooLong)
+    ) || [
         signals.user_agent,
         signals.originator,
         signals.version,
@@ -105,15 +175,44 @@ pub fn evaluate(
     .flatten()
     .any(|v| v.len() > MAX_HEADER_LENGTH)
     {
-        return InspectionResult {
-            allowed: false,
-            category: ClientCategory::Unknown,
-            client_name: None,
-            version: None,
-            reason: "header_too_long",
-            sanitized_user_agent: sanitized_ua,
-            sanitized_originator,
-        };
+        return InspectionResult::reject(
+            ClientCategory::Unknown,
+            None,
+            None,
+            "header_too_long",
+            String::new(),
+            None,
+        );
+    }
+
+    let sanitized_ua = sanitize_text(signals.user_agent.unwrap_or(""), MAX_SANITISED_UA_BYTES);
+    let sanitized_originator = signals
+        .originator
+        .map(|v| sanitize_text(v, MAX_SANITISED_ORIGINATOR_BYTES))
+        .filter(|v| !v.is_empty());
+
+    match signals.extraction_error {
+        Some(HeaderExtractionError::InvalidEncoding) => {
+            return InspectionResult::reject(
+                ClientCategory::Unknown,
+                None,
+                None,
+                "invalid_header_encoding",
+                sanitized_ua,
+                sanitized_originator,
+            );
+        }
+        Some(HeaderExtractionError::DuplicateConflicting) => {
+            return InspectionResult::reject(
+                ClientCategory::Unknown,
+                None,
+                None,
+                "conflicting_client_identity",
+                sanitized_ua,
+                sanitized_originator,
+            );
+        }
+        Some(HeaderExtractionError::TooLong) | None => {}
     }
 
     // 1. Explicit blocklist always wins.
@@ -122,32 +221,30 @@ pub fn evaluate(
         if matches_any_prefix(ua_trimmed, &config.blocked_ua_prefixes)
             || matches_any_prefix(ua_trimmed, &dynamic_rules.extra_blocked_ua_prefixes)
         {
-            return InspectionResult {
-                allowed: false,
-                category: ClientCategory::Unknown,
-                client_name: None,
-                version: None,
-                reason: "blocked_ua_prefix",
-                sanitized_user_agent: sanitized_ua,
+            return InspectionResult::reject(
+                ClientCategory::Unknown,
+                None,
+                None,
+                "blocked_ua_prefix",
+                sanitized_ua,
                 sanitized_originator,
-            };
+            );
         }
     }
 
     // 2. Optional Chat Completions endpoint gate.
     if config.block_chat_completions && is_chat_completions_endpoint(endpoint) {
-        return InspectionResult {
-            allowed: false,
-            category: ClientCategory::Unknown,
-            client_name: None,
-            version: None,
-            reason: "chat_completions_blocked",
-            sanitized_user_agent: sanitized_ua,
+        return InspectionResult::reject(
+            ClientCategory::Unknown,
+            None,
+            None,
+            "chat_completions_blocked",
+            sanitized_ua,
             sanitized_originator,
-        };
+        );
     }
 
-    // 3. Custom UA prefix allowlist (static config + management page rules).
+    // 3. Custom UA prefix allowlist (static config + management page dynamic rules).
     if let Some(ua) = signals.user_agent {
         let ua_trimmed = ua.trim();
         if matches_any_prefix(ua_trimmed, &config.extra_allowed_ua_prefixes)
@@ -165,18 +262,30 @@ pub fn evaluate(
         }
     }
 
-    // 4. Identify official Codex client category & version.
-    let detected = detect_codex_client(signals);
-    let Some(client) = detected else {
-        return InspectionResult {
-            allowed: false,
-            category: ClientCategory::Unknown,
-            client_name: None,
-            version: None,
-            reason: "unrecognized_client",
-            sanitized_user_agent: sanitized_ua,
-            sanitized_originator,
-        };
+    // 4. Identify official Codex client aligned with CPR v3.68.0-rc.4 `auth.rs`,
+    //    checking cross-signal identity consistency.
+    let client = match detect_codex_client(signals) {
+        DetectionOutcome::Identified(client) => client,
+        DetectionOutcome::Conflicting => {
+            return InspectionResult::reject(
+                ClientCategory::Unknown,
+                None,
+                None,
+                "conflicting_client_identity",
+                sanitized_ua,
+                sanitized_originator,
+            );
+        }
+        DetectionOutcome::Unknown => {
+            return InspectionResult::reject(
+                ClientCategory::Unknown,
+                None,
+                None,
+                "unrecognized_client",
+                sanitized_ua,
+                sanitized_originator,
+            );
+        }
     };
 
     // 5. Category switches.
@@ -190,29 +299,28 @@ pub fn evaluate(
         ClientCategory::Unknown => false,
     };
     if !category_allowed {
-        return InspectionResult {
-            allowed: false,
-            category: client.category,
-            client_name: Some(client.name),
-            version: client.version,
-            reason: category_disabled_reason(client.category),
-            sanitized_user_agent: sanitized_ua,
+        return InspectionResult::reject(
+            client.category,
+            Some(client.name),
+            client.version,
+            category_disabled_reason(client.category),
+            sanitized_ua,
             sanitized_originator,
-        };
+        );
     }
 
-    // 6. Strict anti-spoofing mode: require a valid SemVer version (except allowed remote clients
-    //    which legitimately omit Desktop version headers).
-    if config.strict_mode && client.category != ClientCategory::Remote && client.version.is_none() {
-        return InspectionResult {
-            allowed: false,
-            category: client.category,
-            client_name: Some(client.name),
-            version: None,
-            reason: "strict_version_required",
-            sanitized_user_agent: sanitized_ua,
+    // 6. Strict feature mode: require a valid SemVer version (Remote exemption is opt-in).
+    let version_required = config.strict_mode
+        && (client.category != ClientCategory::Remote || !config.allow_remote_without_version);
+    if version_required && client.version.is_none() {
+        return InspectionResult::reject(
+            client.category,
+            Some(client.name),
+            None,
+            "strict_version_required",
+            sanitized_ua,
             sanitized_originator,
-        };
+        );
     }
 
     InspectionResult {
@@ -232,7 +340,13 @@ struct DetectedClient {
     version: Option<String>,
 }
 
-fn detect_codex_client(signals: HeaderSignals<'_>) -> Option<DetectedClient> {
+enum DetectionOutcome {
+    Identified(DetectedClient),
+    Conflicting,
+    Unknown,
+}
+
+fn detect_codex_client(signals: HeaderSignals<'_>) -> DetectionOutcome {
     let ua = signals.user_agent.map(str::trim).filter(|s| !s.is_empty());
     let originator = signals.originator.map(str::trim).filter(|s| !s.is_empty());
     let version_header = signals.version.map(str::trim).filter(|s| !s.is_empty());
@@ -241,65 +355,149 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> Option<DetectedClient> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Check Desktop / Remote signals (aligned with CPR's inspect_codex_client).
-    let desktop_ua_version = ua.and_then(desktop_version_from_user_agent);
-    let client_hint = originator.or(x_client);
-    let is_desktop_hint = client_hint.is_some_and(is_desktop_client_name);
+    // First classify each explicit client hint independently to catch cross-header conflicts.
+    let orig_cat = originator.and_then(classify_hint_category);
+    let xclient_cat = x_client.and_then(classify_hint_category);
+    if let (Some(a), Some(b)) = (orig_cat, xclient_cat)
+        && a != b
+    {
+        return DetectionOutcome::Conflicting;
+    }
+    let hint_cat = orig_cat.or(xclient_cat);
+    let hint_raw = originator.or(x_client);
 
-    if desktop_ua_version.is_some() || is_desktop_hint {
-        // TUI connecting through shared Codex Desktop App Server reports CLI core version in UA.
-        if let Some(ua_str) = ua
-            && is_codex_tui_in_desktop_ua(ua_str)
-            && let Some(core_ver) = desktop_core_version(ua_str)
-            && version_header.is_none_or(|h| h == core_ver)
+    // Check if UA independently identifies a non-Desktop core product (CLI / IDE / SDK).
+    let ua_core = ua.and_then(detect_core_product_from_ua);
+    let ua_has_desktop = ua.is_some_and(|u| contains_ascii_case_insensitive(u, "Codex Desktop"));
+
+    // Desktop family check (mirrors CPR `gateway-api/src/data_plane/auth.rs:208-246`).
+    let is_desktop_family = matches!(hint_cat, Some(ClientCategory::Desktop)) || ua_has_desktop;
+    if is_desktop_family {
+        // Conflict check: e.g. `originator: Codex Desktop` paired with `User-Agent: codex_sdk_ts/0.2.1`
+        // (without Codex Desktop in UA, i.e. not TUI-over-Desktop App Server).
+        if !ua_has_desktop
+            && let Some((core_cat, _, _)) = &ua_core
+            && *core_cat != ClientCategory::Desktop
         {
-            return Some(DetectedClient {
-                category: ClientCategory::Cli,
-                name: "codex-tui".to_owned(),
-                version: parse_semver(core_ver),
-            });
+            return DetectionOutcome::Conflicting;
         }
 
-        // ChatGPT remote mobile/web client without Desktop version header.
-        if version_header.is_none()
-            && desktop_ua_version.is_none()
-            && client_hint.is_some_and(is_chatgpt_remote_client)
+        // Conflict check: UA says Codex Desktop, but originator explicitly claims SDK or IDE.
+        if let Some(hc) = hint_cat
+            && !matches!(
+                hc,
+                ClientCategory::Desktop | ClientCategory::Remote | ClientCategory::Cli
+            )
         {
-            return Some(DetectedClient {
+            return DetectionOutcome::Conflicting;
+        }
+
+        let desktop_app_ver = ua.and_then(desktop_version_from_user_agent);
+        if desktop_app_ver.is_none()
+            && let Some(ua_str) = ua
+            && let Some((trailing_client, trailing_ver)) = user_agent_trailing_client(ua_str)
+        {
+            // 1. TUI connecting via shared Codex Desktop App Server:
+            //    `Codex Desktop/0.179.0 (...) unknown (codex-tui; 0.179.0)`
+            if trailing_client.eq_ignore_ascii_case("codex-tui")
+                && let Some(core_ver) = desktop_core_version(ua_str)
+                && version_header.is_none_or(|v| v == core_ver)
+            {
+                return DetectionOutcome::Identified(DetectedClient {
+                    category: ClientCategory::Cli,
+                    name: "codex-tui".to_owned(),
+                    version: parse_semver(core_ver),
+                });
+            }
+
+            // 2. Official ChatGPT Remote client over Desktop App Server:
+            //    `Codex Desktop/0.179.0 (...) unknown (codex_chatgpt_ios_remote; 1.2.3)`
+            if is_chatgpt_remote_client(trailing_client) {
+                let version = version_header
+                    .and_then(parse_semver)
+                    .or_else(|| parse_semver(trailing_ver));
+                return DetectionOutcome::Identified(DetectedClient {
+                    category: ClientCategory::Remote,
+                    name: trailing_client.to_owned(),
+                    version,
+                });
+            }
+        }
+
+        // Explicit remote hint without Desktop app version marker.
+        if desktop_app_ver.is_none() && matches!(hint_cat, Some(ClientCategory::Remote)) {
+            return DetectionOutcome::Identified(DetectedClient {
                 category: ClientCategory::Remote,
-                name: client_hint.unwrap_or("chatgpt_remote").to_owned(),
-                version: None,
+                name: hint_raw.unwrap_or("codex_chatgpt_remote").to_owned(),
+                version: version_header.and_then(parse_semver),
             });
         }
 
-        let version = version_header
-            .and_then(parse_semver)
-            .or_else(|| desktop_ua_version.and_then(parse_semver));
-        return Some(DetectedClient {
+        // Standard Codex Desktop:
+        // e.g. `Codex Desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1215.61830)`
+        let version = match version_header {
+            Some(v) => parse_semver(v),
+            None => desktop_app_ver.and_then(parse_semver),
+        };
+        return DetectionOutcome::Identified(DetectedClient {
             category: ClientCategory::Desktop,
             name: "Codex Desktop".to_owned(),
             version,
         });
     }
 
-    // Check explicit originator / x-client-name for official core products even if UA is minimal.
-    if let Some(hint) = client_hint
-        && let Some((category, canonical)) = classify_product_name(hint)
-    {
-        let ua_ver = ua.and_then(|u| find_product_version_in_ua(u, canonical));
-        let version = version_header
-            .and_then(parse_semver)
-            .or_else(|| ua_ver.and_then(parse_semver));
-        return Some(DetectedClient {
-            category,
-            name: canonical.to_owned(),
-            version,
+    // Remote client identified directly via originator / x-client-name.
+    if matches!(hint_cat, Some(ClientCategory::Remote)) {
+        if let Some((core_cat, _, _)) = &ua_core
+            && *core_cat != ClientCategory::Remote
+        {
+            return DetectionOutcome::Conflicting;
+        }
+        return DetectionOutcome::Identified(DetectedClient {
+            category: ClientCategory::Remote,
+            name: hint_raw.unwrap_or("codex_chatgpt_remote").to_owned(),
+            version: version_header.and_then(parse_semver),
         });
     }
 
-    // Scan User-Agent product tokens (aligned with CPR CORE_CLIENT_PRODUCTS + sub2api IsCodexCLI).
-    let ua_str = ua?;
-    for token in ua_str.split(|c: char| {
+    // Core client detection via UA & hint, ensuring no cross-category conflict.
+    match (ua_core, hint_cat) {
+        (Some((ua_cat, ua_name, ua_ver)), Some(hc)) => {
+            if ua_cat != hc {
+                return DetectionOutcome::Conflicting;
+            }
+            let version = ua_ver.or_else(|| version_header.and_then(parse_semver));
+            DetectionOutcome::Identified(DetectedClient {
+                category: ua_cat,
+                name: ua_name.to_owned(),
+                version,
+            })
+        }
+        (Some((ua_cat, ua_name, ua_ver)), None) => {
+            let version = ua_ver.or_else(|| version_header.and_then(parse_semver));
+            DetectionOutcome::Identified(DetectedClient {
+                category: ua_cat,
+                name: ua_name.to_owned(),
+                version,
+            })
+        }
+        (None, Some(hc)) => {
+            let name = hint_raw
+                .and_then(|h| classify_product_name(h).map(|(_, n)| n))
+                .unwrap_or(hint_raw.unwrap_or("codex"));
+            DetectionOutcome::Identified(DetectedClient {
+                category: hc,
+                name: name.to_owned(),
+                version: version_header.and_then(parse_semver),
+            })
+        }
+        (None, None) => DetectionOutcome::Unknown,
+    }
+}
+
+fn detect_core_product_from_ua(ua: &str) -> Option<(ClientCategory, &'static str, Option<String>)> {
+    let mut matched: Option<(ClientCategory, &'static str, Option<String>)> = None;
+    for token in ua.split(|c: char| {
         c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';' | ',' | '[' | ']')
     }) {
         if token.is_empty() {
@@ -310,18 +508,38 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> Option<DetectedClient> {
             None => (token, None),
         };
         if let Some((category, canonical)) = classify_product_name(product_name) {
-            let version = raw_ver
-                .and_then(parse_semver)
-                .or_else(|| version_header.and_then(parse_semver));
-            return Some(DetectedClient {
-                category,
-                name: canonical.to_owned(),
-                version,
-            });
+            let ver = raw_ver.and_then(parse_semver);
+            // If an SDK token appears alongside another product, prefer surfacing the stricter
+            // category so disabled SDK clients cannot hide behind a CLI token.
+            match &matched {
+                None => matched = Some((category, canonical, ver)),
+                Some((prev_cat, _, _)) if *prev_cat != category => {
+                    if category == ClientCategory::Sdk {
+                        matched = Some((category, canonical, ver));
+                    }
+                }
+                _ => {}
+            }
         }
     }
+    matched
+}
 
-    None
+fn classify_hint_category(value: &str) -> Option<ClientCategory> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("Codex Desktop")
+        || trimmed.eq_ignore_ascii_case("codex-desktop")
+        || trimmed.eq_ignore_ascii_case("codex_desktop")
+    {
+        return Some(ClientCategory::Desktop);
+    }
+    if is_chatgpt_remote_client(trimmed) {
+        return Some(ClientCategory::Remote);
+    }
+    let name = trimmed
+        .split_once('/')
+        .map_or(trimmed, |(product, _)| product);
+    classify_product_name(name).map(|(cat, _)| cat)
 }
 
 fn classify_product_name(name: &str) -> Option<(ClientCategory, &'static str)> {
@@ -343,79 +561,84 @@ fn classify_product_name(name: &str) -> Option<(ClientCategory, &'static str)> {
     None
 }
 
-fn is_desktop_client_name(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    lower == "codex desktop"
-        || lower == "codex-desktop"
-        || lower == "codex_desktop"
-        || lower.starts_with("codex desktop/")
-        || is_chatgpt_remote_client(value)
+/// Aligned with CPR `auth.rs`: `codex_chatgpt_<platform>_remote` (non-empty platform).
+#[must_use]
+pub fn is_chatgpt_remote_client(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("codex_chatgpt_")
+        .and_then(|rest| rest.strip_suffix("_remote"))
+        .is_some_and(|platform| {
+            !platform.is_empty()
+                && platform
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
 }
 
-fn is_chatgpt_remote_client(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
-    lower.contains("chatgpt") && lower.contains("remote")
-}
-
-fn desktop_version_from_user_agent(ua: &str) -> Option<&str> {
-    let needle = b"codex desktop";
-    let bytes = ua.as_bytes();
-    if bytes.len() <= needle.len() {
-        return None;
-    }
-    let idx = bytes
-        .windows(needle.len())
-        .position(|window| window.eq_ignore_ascii_case(needle))?;
-    let rest = ua.get(idx + needle.len()..)?;
-    let rest = rest.strip_prefix('/')?;
-    let ver = rest
-        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';' | ','))
+/// Aligned with CPR `auth.rs`: extract Desktop app version after `Codex Desktop;`.
+/// Example: `Codex Desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1215.61830)`
+/// -> `Some("26.1215.61830")`.
+#[must_use]
+pub fn desktop_version_from_user_agent(user_agent: &str) -> Option<&str> {
+    let marker = "Codex Desktop;";
+    let start = find_ascii_case_insensitive(user_agent, marker)? + marker.len();
+    user_agent
+        .get(start..)?
+        .trim_start()
+        .split([')', ' ', ';', ','])
         .next()
-        .filter(|s| !s.is_empty())?;
-    Some(ver)
 }
 
-fn desktop_core_version(ua: &str) -> Option<&str> {
-    desktop_version_from_user_agent(ua)
+/// Aligned with CPR `auth.rs`: extract Codex Core version after `Codex Desktop/`.
+/// Example: `Codex Desktop/0.179.0 (Windows ...)` -> `Some("0.179.0")`.
+#[must_use]
+pub fn desktop_core_version(user_agent: &str) -> Option<&str> {
+    let (product, rest) = user_agent.split_once('/')?;
+    let (version, _) = rest.split_once(' ')?;
+    product
+        .eq_ignore_ascii_case("Codex Desktop")
+        .then_some(version)
 }
 
-fn is_codex_tui_in_desktop_ua(ua: &str) -> bool {
-    let lower = ua.to_ascii_lowercase();
-    lower.contains("codex-tui")
+/// Aligned with CPR `auth.rs`: parse trailing ` (<client>; <version>)` in User-Agent.
+fn user_agent_trailing_client(user_agent: &str) -> Option<(&str, &str)> {
+    let (_, suffix) = user_agent.strip_suffix(')')?.rsplit_once(" (")?;
+    let (name, version) = suffix.split_once("; ")?;
+    let valid_token = |value: &str| {
+        !value.is_empty()
+            && !value.contains(['(', ')', ';'])
+            && !value.bytes().any(|b| b.is_ascii_whitespace())
+    };
+    (valid_token(name) && valid_token(version)).then_some((name, version))
 }
 
-fn find_product_version_in_ua<'a>(ua: &'a str, product: &str) -> Option<&'a str> {
-    for token in ua.split(|c: char| {
-        c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';' | ',' | '[' | ']')
-    }) {
-        if let Some((name, ver)) = token.split_once('/')
-            && name.eq_ignore_ascii_case(product)
-            && !ver.is_empty()
-        {
-            return Some(ver);
-        }
-    }
-    None
-}
-
-/// Parse a SemVer string (`MAJOR.MINOR.PATCH[-pre][+build]`), ignoring leading `v`.
+/// Strict SemVer parser aligned with CPR `CodexClientVersion::parse`.
 #[must_use]
 pub fn parse_semver(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    if trimmed.is_empty() || trimmed.len() > 64 {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_VERSION_LENGTH
+        || trimmed.bytes().any(|b| b.is_ascii_control())
+    {
         return None;
     }
-    let without_build = trimmed.split('+').next()?;
-    let core = without_build.split('-').next()?;
-    let mut parts = core.split('.');
-    let major: u64 = parts.next()?.parse().ok()?;
-    let minor: u64 = parts.next()?.parse().ok()?;
-    let patch: u64 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
+    let version = Version::parse(trimmed).ok()?;
+    Some(version.to_string())
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    find_ascii_case_insensitive(haystack, needle).is_some()
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    let _ = (major, minor, patch);
-    Some(trimmed.to_owned())
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 fn is_chat_completions_endpoint(endpoint: &str) -> bool {
@@ -445,17 +668,10 @@ fn category_disabled_reason(category: ClientCategory) -> &'static str {
     }
 }
 
-fn first_header_str<'a>(headers: &'a [MiddlewareHeader], target: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|h| h.name.eq_ignore_ascii_case(target))
-        .and_then(|h| std::str::from_utf8(&h.value).ok())
-}
-
 #[must_use]
 pub fn sanitize_text(raw: &str, max_bytes: usize) -> String {
-    let cleaned: String = raw
-        .trim()
+    let bounded = truncate_utf8(raw.trim(), max_bytes.saturating_mul(2));
+    let cleaned: String = bounded
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
