@@ -343,12 +343,12 @@ impl GuardStore {
     pub async fn snapshot_audit(&self, host: &HostClient) -> AuditSnapshot {
         let _persist_guard = self.inner.audit_persist_lock.lock().await;
         let _ = self.hydrate_audit_under_lock(host).await;
-        if self.inner.audit_dirty.load(Ordering::Acquire) {
-            if let Err(_err) = self.persist_audit_under_lock(host).await {
-                self.inner
-                    .audit_write_failures
-                    .fetch_add(1, Ordering::Relaxed);
-            }
+        if self.inner.audit_dirty.load(Ordering::Acquire)
+            && self.persist_audit_under_lock(host).await.is_err()
+        {
+            self.inner
+                .audit_write_failures
+                .fetch_add(1, Ordering::Relaxed);
         }
         self.read_memory_snapshot()
     }

@@ -513,10 +513,10 @@ fn detect_core_product_from_ua(ua: &str) -> Option<(ClientCategory, &'static str
             // category so disabled SDK clients cannot hide behind a CLI token.
             match &matched {
                 None => matched = Some((category, canonical, ver)),
-                Some((prev_cat, _, _)) if *prev_cat != category => {
-                    if category == ClientCategory::Sdk {
-                        matched = Some((category, canonical, ver));
-                    }
+                Some((prev_cat, _, _))
+                    if *prev_cat != category && category == ClientCategory::Sdk =>
+                {
+                    matched = Some((category, canonical, ver));
                 }
                 _ => {}
             }
