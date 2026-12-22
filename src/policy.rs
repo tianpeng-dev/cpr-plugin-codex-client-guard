@@ -151,7 +151,9 @@ impl Guard {
             return done();
         }
         if result.allowed {
-            self.store.record_allowed(&call.host).await;
+            self.store
+                .record_allowed(&call.host, result.category.as_str())
+                .await;
         } else {
             // 终态观察不能拒绝已完成的请求，跨策略变更的命中也只记为观察
             self.flag(
@@ -159,7 +161,7 @@ impl Guard {
                 cfg,
                 &result,
                 AuditEvent {
-                    timestamp_ms: event.completed_at_ms,
+                    timestamp_ms: now_ms(),
                     action: AuditAction::DryRun,
                     category: result.category.as_str().into(),
                     reason: result.reason.into(),
@@ -182,6 +184,7 @@ impl Guard {
             )
             .await;
         }
+        self.store.insights().checkpoint(&call.host).await;
         done()
     }
 

@@ -2,6 +2,7 @@
 pub mod account_cache;
 pub mod config;
 pub mod detector;
+mod insights;
 pub mod management;
 pub mod policy;
 pub mod state_store;

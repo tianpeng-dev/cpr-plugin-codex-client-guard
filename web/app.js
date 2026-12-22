@@ -196,7 +196,7 @@
   const fields = [...clients, ...advanced];
   const modes = {
     off: ["已暂停", "暂停检查和记录，由 CPR 正常调度"],
-    shadow: ["影子观察", "记录命中，所有请求照常转发"],
+    shadow: ["影子观察", "只记录，不拦截"],
     enforce: ["正式拦截", "违规请求排除 OAuth 候选，仅剩受保护账号时拒绝请求"],
   };
   const mode = (c) => (!c.enabled ? "off" : c.dryRun ? "shadow" : "enforce");
@@ -233,25 +233,64 @@
       }
     }
   }
+  const names = {
+    desktop: "Desktop",
+    cli: "CLI / TUI",
+    ide: "IDE",
+    remote: "Remote",
+    sdk: "SDK / Exec",
+    custom_allowlist: "自定义放行",
+    unknown: "未识别",
+  };
+  const groups = [
+    ["extraAllowedUaPrefixes", "放行前缀", 4],
+    ["extraBlockedUaPrefixes", "禁止前缀", 2],
+    ["staticAllow", "静态放行", 4],
+    ["blockedUaPrefixes", "静态禁止", 2],
+  ];
+  const labels = {
+    mode: "运行模式",
+    missingContextPolicy: "入口请求头为空",
+    ...Object.fromEntries([...groups, ...fields].map(([k, n]) => [k, n])),
+  };
+  let range = "session",
+    conflict = false,
+    mergePlan,
+    received = 0;
+  const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const override = () =>
+    state.rulesVersion == null
+      ? "宿主初始配置"
+      : "页面策略 v" + state.rulesVersion;
   async function action(work) {
     if (busy) return;
     notify("");
     lock(true);
     try {
       await work();
-    } catch (err) {
-      notify(err.message || "操作失败，请重试", true);
-      if (err.status === 409) $("dirty").textContent = "存在新版本，草稿已保留";
+    } catch (e) {
+      notify(e.message || "操作失败，请重试", true);
+      if (e.status === 409 && !$("editor").hidden) {
+        conflict = true;
+        mergePlan = null;
+        $("diff").replaceChildren();
+        $("conflict").hidden = false;
+        $("merge").textContent = "对比并合并";
+        $("conflict").scrollIntoView({ block: "nearest" });
+      }
     } finally {
       lock(false);
       if (state) {
         $("edit").disabled = state.rulesLoadState !== "ready";
         $("clear").disabled = !state.audit.totalChecked;
+        $("downgrade").disabled = !!state.insights?.paused;
         if (!$("editor").hidden) dirty();
       }
     }
   }
-  function confirmAction(title, impact, cta, fn) {
+  function confirmAction(title, impact, cta, fn, level = "danger") {
+    $("assessment").replaceChildren();
+    $("yes").className = level === "warn" ? "caution" : "destructive";
     $("question").textContent = title;
     $("impact").textContent = impact;
     $("yes").textContent = cta;
@@ -260,6 +299,8 @@
       fn();
     };
     $("no").onclick = () => $("confirm").close();
+    $("no").disabled = false;
+    $("yes").disabled = false;
     $("confirm").showModal();
     $("no").focus();
   }
@@ -298,53 +339,254 @@
     };
     return { expectedVersion: state.rulesVersion, config, rules };
   }
+  function values({ config: c, rules: r }) {
+    const result = {
+      mode: mode(c),
+      missingContextPolicy: c.missingContextPolicy,
+      ...r,
+      staticAllow: c.extraAllowedUaPrefixes,
+      blockedUaPrefixes: c.blockedUaPrefixes,
+    };
+    for (const [k] of fields) result[k] = c[k];
+    return result;
+  }
+  function describe(k, v) {
+    if (k === "mode") return modes[v][0];
+    if (k === "missingContextPolicy")
+      return v === "block" ? "按违规处理" : "放行并告警";
+    if (Array.isArray(v)) return v.join("、") || "无";
+    return v ? "开启" : "关闭";
+  }
+  const changes = (from, to) =>
+    Object.keys(labels).filter((k) => !equal(from[k], to[k]));
+  const rangeName = () =>
+    ({ session: "本次启动", day: "最近 24 小时", history: "历史累计" })[range];
+  function validate() {
+    let count = 0;
+    const entries = [],
+      errors = {},
+      encoder = new TextEncoder();
+    const issue = (row, message, warn = false) => {
+      if (!warn) count++;
+      errors[row.id].push({
+        text: "第 " + row.line + " 行 · " + message,
+        warn,
+      });
+    };
+    for (const [id, , min] of groups) {
+      errors[id] = [];
+      let n = 0;
+      $(id)
+        .value.split(/\r?\n/)
+        .forEach((raw, i) => {
+          const v = raw.trim();
+          if (!v) return;
+          n++;
+          const row = {
+            id,
+            line: i + 1,
+            allow: min === 4,
+            v: v.replace(/[A-Z]/g, (c) => c.toLowerCase()),
+          };
+          const size = encoder.encode(v).length;
+          if (n > 64) issue(row, "超过 64 条上限");
+          else if (/[\u0000-\u001f\u007f-\u009f]/.test(raw))
+            issue(row, "含控制字符");
+          else if (size < min || size > 128)
+            issue(row, "需要 " + min + "–128 字节");
+          else if (row.allow && BROAD_PREFIXES.has(row.v))
+            issue(row, "范围过宽，请写明产品前缀");
+          else {
+            const dup = entries.find(
+              (x) => x.v === row.v && x.allow === row.allow,
+            );
+            if (dup)
+              issue(row, "与" + labels[dup.id] + "第 " + dup.line + " 行重复");
+            else entries.push(row);
+          }
+        });
+      $(id + "Count").textContent = n + " / 64 · 每条 " + min + "–128 字节";
+    }
+    for (const row of entries.filter((x) => x.allow)) {
+      const match = entries.find(
+        (b) => !b.allow && (row.v.startsWith(b.v) || b.v.startsWith(row.v)),
+      );
+      if (match)
+        issue(
+          row,
+          (row.v.startsWith(match.v) ? "完全被覆盖" : "部分重叠") +
+            "，" +
+            labels[match.id] +
+            "第 " +
+            match.line +
+            " 行优先",
+          true,
+        );
+    }
+    for (const [id] of groups) {
+      $(id).setAttribute(
+        "aria-invalid",
+        String(errors[id].some((e) => !e.warn)),
+      );
+      $(id + "Error").replaceChildren(
+        ...errors[id]
+          .slice(0, 4)
+          .map((e) => node("small", e.text, e.warn ? "warn" : "danger")),
+      );
+    }
+    $("staticTitle").textContent =
+      "静态前缀 · 放行 " +
+      lines("staticAllow").length +
+      " / 禁止 " +
+      lines("blockedUaPrefixes").length;
+    const warnings = Object.values(errors).flat().length - count;
+    $("errors").hidden = !(count || warnings);
+    $("errors").textContent = count
+      ? count + " 处前缀错误"
+      : warnings + " 处规则重叠";
+    $("errors").className = count ? "danger quiet" : "warn quiet";
+    $("errors").onclick = () => {
+      showPanel("lists");
+      const id = groups.find(([k]) =>
+        errors[k].some((e) => !count || !e.warn),
+      )[0];
+      if ($("staticRules").contains($(id))) $("staticRules").open = true;
+      $(id).focus();
+    };
+    return count;
+  }
   function dirty() {
     const data = draft(),
-      changed = JSON.stringify(data) !== original;
-    $("save").disabled = busy || !changed || state.rulesLoadState !== "ready";
-    $("modeHelp").textContent = modes[mode(data.config)][1];
-    $("modeHelp").className = mode(data.config) === "enforce" ? "warn" : "";
+      c = data.config,
+      n = changes(values(state), values(data)).length,
+      bad = validate();
+    $("save").disabled =
+      busy || !n || bad > 0 || conflict || state.rulesLoadState !== "ready";
+    $("test").disabled = busy || bad > 0;
+    $("modeHelp").textContent = modes[mode(c)][1];
+    $("modeHelp").className = mode(c) === "enforce" ? "warn" : "";
+    $("save").className = mode(c) === "enforce" ? "caution" : "primary";
     $("allowRemoteWithoutVersion").disabled =
-      busy || !data.config.allowRemote || !data.config.strictMode;
-    $("dirty").textContent = changed ? "有未保存的更改" : "";
+      busy || !c.allowRemote || !c.strictMode;
+    $("dirty").textContent = conflict
+      ? "版本冲突 · 草稿已保留"
+      : n
+        ? n + " 项更改待保存"
+        : "暂无更改";
+    for (const [k] of clients)
+      $(k + "State").textContent = c[k] ? "允许" : "禁用";
+  }
+  function fill(v) {
+    for (const [k] of fields) $(k).checked = v[k];
+    $("missingContextPolicy").value = v.missingContextPolicy;
+    for (const [k] of groups) $(k).value = v[k].join("\n");
+    $("staticRules").open = !!(
+      v.staticAllow.length + v.blockedUaPrefixes.length
+    );
+    document.querySelector('[name="mode"][value="' + v.mode + '"]').checked =
+      true;
+  }
+  function bindSimulator(editing) {
+    $("toolsSim").open = false;
+    $(editing ? "draftSim" : "tools").append($("toolsSim"));
+    $("simulationScope").textContent =
+      (editing ? "使用当前未保存草稿" : "使用已保存的策略") +
+      "，不发送推理请求，不写入审计";
+    $("result").textContent = "";
+    $("test").disabled = false;
+    delete $("test").dataset.lock;
   }
   function edit(prefix) {
-    const c = state.config;
+    conflict = false;
+    mergePlan = null;
+    $("conflict").hidden = true;
+    $("diff").replaceChildren();
     notify("");
     $("editor").hidden = false;
     $("home").hidden = true;
     $("restore").hidden = state.rulesVersion == null || !state.initialConfig;
     $("revision").textContent =
-      state.rulesVersion == null
-        ? "沿用宿主初始配置，保存后以本页为准"
-        : "策略版本 " + state.rulesVersion + " · 本页配置优先";
-    for (const [key] of fields) $(key).checked = c[key];
-    $("missingContextPolicy").value = c.missingContextPolicy;
-    for (const key of ["extraAllowedUaPrefixes", "extraBlockedUaPrefixes"])
-      $(key).value = state.rules[key].join("\n");
-    $("staticAllow").value = c.extraAllowedUaPrefixes.join("\n");
-    $("blockedUaPrefixes").value = c.blockedUaPrefixes.join("\n");
-    $("staticRules").open = !!(
-      c.extraAllowedUaPrefixes.length + c.blockedUaPrefixes.length
-    );
-    document.querySelector('[name="mode"][value="' + mode(c) + '"]').checked =
-      true;
+      override() +
+      (state.rulesVersion == null
+        ? " · 首次保存后以本页为准"
+        : " · 本页配置优先");
+    bindSimulator(true);
+    fill(values(state));
     original = JSON.stringify(draft());
     showPanel(prefix ? "lists" : "access");
     if (prefix) {
-      const values = lines("extraAllowedUaPrefixes");
-      if (!values.includes(prefix)) values.push(prefix);
-      $("extraAllowedUaPrefixes").value = values.join("\n");
+      const list = lines("extraAllowedUaPrefixes");
+      if (!list.includes(prefix)) list.push(prefix);
+      $("extraAllowedUaPrefixes").value = list.join("\n");
       $("extraAllowedUaPrefixes").focus();
-    } else $("cancel").focus();
+    } else document.querySelector("[name=mode]:checked").focus();
     dirty();
   }
   function back() {
     $("editor").hidden = true;
     $("home").hidden = false;
+    bindSimulator(false);
     $("edit").focus();
   }
+  function merge() {
+    if (!mergePlan)
+      return action(async () => {
+        await post("rules/reload");
+        const next = await apiRequest("GET", "api/overview");
+        if (next.rulesLoadState !== "ready")
+          throw Error("读取最新策略失败，请重试");
+        const before = values(state),
+          mine = values(draft()),
+          theirs = values(next);
+        const selections = {};
+        $("diff").replaceChildren();
+        for (const k of changes(before, theirs)) {
+          const line = node("div", null, "mergeRow");
+          const both = !equal(mine[k], before[k]) && !equal(mine[k], theirs[k]);
+          line.append(
+            node("strong", labels[k]),
+            node("p", "最新 · " + describe(k, theirs[k])),
+          );
+          if (both) {
+            line.append(node("p", "草稿 · " + describe(k, mine[k])));
+            const pick = node("select");
+            pick.setAttribute("aria-label", labels[k] + "冲突处理");
+            pick.add(new Option("请选择要保留的值", ""));
+            pick.add(new Option("保留草稿", "draft"));
+            pick.add(new Option("使用最新", "latest"));
+            selections[k] = pick;
+            line.append(pick);
+          }
+          $("diff").append(line);
+        }
+        $("diff").append(
+          node("p", "未冲突的更改将自动合并，合并后请核对并保存"),
+        );
+        mergePlan = { next, selections };
+        $("merge").textContent = "合并到草稿";
+      });
+    const { next, selections } = mergePlan,
+      base = values(state),
+      mine = values(draft()),
+      result = values(next);
+    for (const k of changes(base, mine)) {
+      if (selections[k] && !selections[k].value) {
+        selections[k].focus();
+        notify("请选择保留的值", true);
+        return;
+      }
+      if (selections[k]?.value !== "latest") result[k] = mine[k];
+    }
+    state = next;
+    received = Date.now();
+    render();
+    edit();
+    fill(result);
+    dirty();
+    notify("已合并到草稿，核对后再保存");
+  }
   function save() {
+    if ($("save").disabled) return;
     const data = draft();
     const submit = () =>
       action(async () => {
@@ -354,20 +596,132 @@
         back();
         notify("策略已保存并生效");
       });
-    if (mode(data.config) === "enforce") {
+    if (mode(data.config) !== "enforce") return submit();
+    return action(async () => {
+      const live = await apiRequest("GET", "api/overview");
+      if (live.rulesLoadState !== "ready") throw Error("策略尚未就绪");
+      if (live.rulesVersion !== data.expectedVersion)
+        throw Object.assign(Error("策略已在其他页面更新"), { status: 409 });
       confirmAction(
         "应用正式拦截策略？",
-        "命中规则的请求将无法使用受保护的 OAuth 账号，可能收到 403",
+        "违规请求会排除 OpenAI OAuth 候选，仅剩受保护账号时返回 403",
         "确认拦截",
         submit,
+        "warn",
       );
-    } else submit();
+      const c = data.config,
+        p = $("assessment"),
+        day = live.insights?.day;
+      const list = (b) =>
+        clients
+          .filter(([k]) => c[k] === b)
+          .map(([, n]) => n)
+          .join("、") || "无";
+      p.append(
+        node("strong", "允许 · " + list(true)),
+        node("p", "禁用 · " + list(false) + "，未识别且未放行的客户端也受限"),
+      );
+      const before = values(live),
+        after = values(data);
+      for (const k of changes(before, after))
+        p.append(
+          node(
+            "p",
+            labels[k] +
+              " · " +
+              describe(k, before[k]) +
+              " → " +
+              describe(k, after[k]),
+          ),
+        );
+      p.append(node("strong", "最近 24 小时 · 历史判定"));
+      p.append(
+        node(
+          "p",
+          day && live.insights.healthy && !live.insights.paused
+            ? "受检 " +
+                day.totalChecked +
+                " · 影子命中 " +
+                day.totalDryRun +
+                " · 待复核 " +
+                day.review +
+                "\n自 " +
+                stamp(Math.max(live.insights.dayStart, live.insights.since)) +
+                " 起，未按草稿重算"
+            : "分类统计不可用，建议暂缓启用",
+          "warn",
+        ),
+      );
+      if (!day?.totalChecked) p.append(node("p", "暂无可供判断的样本", "warn"));
+    });
+  }
+  const selected = () => state.insights?.[range] || {};
+  const inRange = () => {
+    const i = state.insights,
+      cutoff =
+        range === "history" || !i
+          ? 0
+          : range === "session"
+            ? i.start
+            : Math.max(i.since, i.dayStart);
+    return state.audit.recent
+      .map((r, n) => ({ ...r, review: state.reviewFlags?.[n] ?? false }))
+      .filter((r) => r.timestampMs >= cutoff);
+  };
+  function filtersOpen(open) {
+    $("filters").hidden = !open;
+    $("toggleFilters").setAttribute("aria-expanded", String(open));
+  }
+  function resetFilters() {
+    for (const k of ["filter", "category", "reason", "search"]) $(k).value = "";
+    $("onlyReview").checked = false;
+    page = 0;
+  }
+  function drill(code, review = false) {
+    resetFilters();
+    filtersOpen(true);
+    $("onlyReview").checked = review;
+    $("category").value = code;
+    renderAudit();
+    $("recordHeading").focus();
+    $("recordHeading").scrollIntoView({ block: "nearest" });
   }
   function renderAudit() {
-    const audit = state.audit,
-      target = $("audit"),
-      filter = $("filter").value;
-    const rows = audit.recent.filter((row) => !filter || row.action === filter);
+    const target = $("audit"),
+      filter = $("filter").value,
+      category = $("category").value,
+      q = $("search").value.trim().toLowerCase(),
+      review = $("onlyReview").checked;
+    const matches = inRange().filter(
+      (r) =>
+        (!filter || r.action === filter) &&
+        (!category || r.category === category) &&
+        (!review || r.review) &&
+        (!q || r.userAgent.toLowerCase().includes(q)),
+    );
+    const counts = new Map();
+    for (const row of matches)
+      counts.set(row.reason, (counts.get(row.reason) || 0) + 1);
+    const reason = $("reason").value,
+      rows = matches.filter((r) => !reason || r.reason === reason);
+    const filtering = filter || category || q || reason || review;
+    $("toggleFilters").textContent = filtering ? "已筛选" : "筛选";
+    $("reasons").replaceChildren();
+    $("reasons").hidden = !matches.length;
+    for (const [code, n] of [...counts]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 4)) {
+      const b = node("button", (REASON_LABELS[code] || code) + " · " + n);
+      b.setAttribute("aria-pressed", String(reason === code));
+      b.onclick = () => {
+        filtersOpen(true);
+        $("reason").value = reason === code ? "" : code;
+        page = 0;
+        renderAudit();
+      };
+      $("reasons").append(b);
+    }
+    const expanded = new Set(all(".event[open]").map((e) => e.dataset.key));
     target.replaceChildren();
     $("auditFoot").hidden = !rows.length;
     page = Math.max(0, Math.min(page, Math.ceil(rows.length / pageSize) - 1));
@@ -396,27 +750,46 @@
     if (!rows.length) {
       const box = node("div", null, "empty");
       box.append(
-        node("strong", filter ? "没有符合筛选条件的记录" : "暂无命中记录"),
+        node("strong", filtering ? "没有符合筛选条件的记录" : "暂无命中记录"),
         node(
           "p",
-          filter
-            ? "选择全部记录查看其他结果"
-            : "仅显示影子命中和策略拒绝的请求",
+          filtering
+            ? "调整筛选条件，明细仅保留最近 100 条命中"
+            : rangeName() + " · 仅记录影子命中和策略拒绝",
         ),
       );
+      if (filtering) {
+        const reset = node("button", "重置筛选", "quiet");
+        reset.onclick = () => {
+          resetFilters();
+          renderAudit();
+        };
+        box.append(reset);
+      }
       target.append(box);
+      return;
     }
     for (const r of rows.slice(page * pageSize, (page + 1) * pageSize)) {
       const wrap = node("details", null, "event"),
         head = node("summary");
-      const blocked = r.action === "blocked";
+      wrap.dataset.key = [r.timestampMs, r.reason, r.category, r.action].join(
+        "/",
+      );
+      wrap.open = expanded.has(wrap.dataset.key);
       head.append(
         node(
           "span",
-          blocked ? "策略拒绝" : "影子命中",
-          blocked ? "danger" : "warn",
+          r.action === "blocked" ? "策略拒绝" : "影子命中",
+          r.action === "blocked" ? "danger" : "warn",
         ),
-        node("span", REASON_LABELS[r.reason] || r.reason),
+        node(
+          "span",
+          (r.review ? "待复核 · " : "") +
+            (r.category === "unknown" || !r.category
+              ? ""
+              : (names[r.category] || r.category) + " · ") +
+            (REASON_LABELS[r.reason] || r.reason),
+        ),
         node("span", r.model || "—", "model"),
         node("time", stamp(r.timestampMs)),
       );
@@ -444,67 +817,179 @@
       target.append(wrap);
     }
   }
+  function renderRange() {
+    const i = state.insights,
+      s = selected(),
+      totals = range === "history" || !i ? state.audit : s;
+    for (const b of all("[data-range]"))
+      b.setAttribute("aria-pressed", String(b.dataset.range === range));
+    for (const k of [
+      "totalChecked",
+      "totalAllowed",
+      "totalDryRun",
+      "totalBlocked",
+    ])
+      $(k).textContent = format(totals[k]);
+    $("period").textContent =
+      range === "history"
+        ? "历史累计 · 含升级前数据"
+        : rangeName() +
+          " · 自 " +
+          stamp(range === "day" ? Math.max(i.since, i.dayStart) : i.start) +
+          " 起";
+    $("fresh").textContent =
+      "最近受检 " +
+      stamp(i?.last) +
+      " · 刷新于 " +
+      new Date(received).toLocaleTimeString("zh-CN", { hour12: false });
+    $("reviewAlert").hidden = !s.review;
+    $("reviewAlert").textContent =
+      s.review + " 次命中带有常用客户端特征，建议复核 →";
+    $("reviewAlert").onclick = () => drill("", true);
+    const missing = Math.max(0, totals.totalChecked - (s.totalChecked || 0));
+    $("coverage").textContent = !i?.healthy
+      ? "分类统计读写异常，数据可能不完整"
+      : i.paused
+        ? "已准备回退，分类统计暂停持久化，重启后恢复"
+        : range === "history" && missing
+          ? format(missing) + " 次受检没有分类数据，未计入分布与复核"
+          : "";
+    $("coverage").hidden = !$("coverage").textContent;
+    $("distributionNote").textContent = s.totalChecked
+      ? "已分类 " + format(s.totalChecked) + " 次"
+      : "暂无样本";
+    const rows = $("breakdown");
+    rows.replaceChildren();
+    const table = node("table"),
+      th = node("tr"),
+      thead = node("thead"),
+      tbody = node("tbody");
+    for (const col of [
+      "客户端",
+      "受检",
+      "影子命中",
+      "拒绝",
+      "命中率",
+      "待复核",
+    ])
+      th.append(node("th", col));
+    thead.append(th);
+    table.append(thead, tbody);
+    rows.append(table);
+    for (const [code, name] of Object.entries(names)) {
+      const [a, d, b, r] = s.clients?.[code] || [0, 0, 0, 0],
+        n = a + d + b;
+      const tr = node("tr"),
+        td = node("td"),
+        button = node("button", name, "link");
+      button.onclick = () => drill(code);
+      button.disabled = !n;
+      button.setAttribute("aria-label", "查看 " + name + " 命中记录");
+      td.append(button);
+      tr.append(td);
+      for (const [k, v] of [
+        n,
+        d,
+        b,
+        n ? (((d + b) * 100) / n).toFixed(1) + "%" : "—",
+        r,
+      ].entries()) {
+        const cell = node("td", v, k === 4 && r ? "warn" : "");
+        cell.dataset.label = th.children[k + 1].textContent;
+        tr.append(cell);
+      }
+      tbody.append(tr);
+    }
+    $("legend").textContent =
+      "命中率按影子命中与拒绝之和计算 · 受检按完成事件或调度拒绝计数 · 待复核仅为特征提示，不能证明身份" +
+      (range === "day" ? " · 按分钟汇总" : "");
+    renderAudit();
+  }
   function render() {
     const c = state.config,
       h = state.health,
+      i = state.insights,
       m = mode(c);
-    $("result").textContent = "";
     $("mode").textContent = modes[m][0];
+    $("mode").className = m === "enforce" ? "warn" : "";
     $("scope").textContent = "OpenAI OAuth · " + modes[m][1];
-    $("summary").replaceChildren(
-      ...clients.map(([key, label]) => {
-        const item = node("span", label, c[key] ? "allowed" : "muted");
-        item.prepend(node("b", c[key] ? "✓" : "–"));
-        item.setAttribute("aria-label", label + (c[key] ? " 允许" : " 禁用"));
-        return item;
-      }),
-    );
-    for (const key of Object.keys(state.audit))
-      if ($(key)) $(key).textContent = format(state.audit[key]);
+    $("summary").replaceChildren();
+    for (const [allowed, label] of [
+      [true, "允许"],
+      [false, "禁用"],
+    ]) {
+      const list = clients
+        .filter(([key]) => c[key] === allowed)
+        .map(([, text]) => text);
+      if (!list.length) continue;
+      const line = node("span", null, allowed ? "allowed" : "muted");
+      line.append(node("b", label), node("span", list.join(" · ")));
+      $("summary").append(line);
+    }
+    renderRange();
+    const unavailable = state.rulesLoadState !== "ready";
     const warning =
-      state.rulesLoadState !== "ready" ||
       h.accountLookupFail ||
       h.missingContextCount ||
       h.auditWriteFailures ||
-      h.logDroppedCount;
-    $("health").textContent = warning ? "需要检查" : "正常";
-    $("health").className = warning ? "warn" : "ok";
+      h.logDroppedCount ||
+      h.unknownAccountCount ||
+      !i?.healthy ||
+      i?.paused;
+    const waiting = !i?.session.totalChecked;
+    $("health").textContent = unavailable
+      ? "策略异常"
+      : warning
+        ? "需要检查"
+        : m === "off"
+          ? "已暂停"
+          : waiting
+            ? "等待流量"
+            : "运行正常";
+    $("health").className = unavailable
+      ? "danger"
+      : warning
+        ? "warn"
+        : waiting || m === "off"
+          ? "muted"
+          : "ok";
     const stats = [
+      ["策略来源", override()],
+      ["插件启动", stamp(i?.boot)],
+      ["最近受检", stamp(i?.last)],
       [
-        "策略来源",
-        state.rulesVersion == null
-          ? "宿主初始配置"
-          : "页面策略 v" + state.rulesVersion,
+        "账号查询成功 / 失败",
+        (h.accountLookupOk || 0) + " / " + (h.accountLookupFail || 0),
       ],
-      ["账号查询成功 / 失败", h.accountLookupOk + " / " + h.accountLookupFail],
       ["未知账号", h.unknownAccountCount],
       ["缺少请求头", h.missingContextCount],
-      ["混合池过滤次数", h.filteredSchedules],
+      ["混合池过滤", h.filteredSchedules],
       ["审计写入失败", h.auditWriteFailures],
       ["合并写入跳过", h.auditDroppedPersists],
       ["宿主日志丢弃", h.logDroppedCount],
-      ["最近写入", stamp(h.lastAuditPersistMs)],
+      ["最近审计写入", stamp(h.lastAuditPersistMs)],
     ];
     $("stats").replaceChildren(
       ...stats.map(([label, value]) => {
         const d = node("div");
-        d.append(node("dt", label), node("dd", value));
+        d.append(node("dt", label), node("dd", value ?? 0));
         return d;
       }),
     );
     $("healthNote").textContent =
       state.rulesLastError ||
-      "诊断计数从本次启动开始，累计受检包含升级前的历史统计";
-    if (state.rulesLoadState !== "ready") {
+      "诊断计数从本次启动开始 · 查询次数与受检次数独立统计";
+    if (unavailable) {
       $("diagnostics").open = true;
       notify("策略读取异常，当前委托 CPR 调度，请刷新后重试", true);
     }
-    renderAudit();
   }
   async function refresh() {
     const next = await apiRequest("GET", "api/overview");
-    page = 0;
+    if (!next.insights) range = "history";
+    if (state?.rulesVersion !== next.rulesVersion) $("result").textContent = "";
     state = next;
+    received = Date.now();
     render();
   }
   function maybeDiscard(fn) {
@@ -517,7 +1002,38 @@
         fn,
       );
   }
+  // CPR sizes its iframe to max(available height, measured body). Some embedded
+  // Chromium surfaces expose physical rather than CSS pixels inside the frame.
+  // Only compensate a stable doubled frame; never inspect the parent document.
+  function adaptFrame() {
+    if (window === window.top) return;
+    let timer;
+    const measure = () => {
+      const root = document.documentElement;
+      const hostHeight = parseFloat(
+        getComputedStyle(root).getPropertyValue("--plugin-viewport-height"),
+      );
+      if (!hostHeight) return;
+      const expected = Math.max(
+        hostHeight,
+        Math.ceil(document.body.getBoundingClientRect().height),
+      );
+      const ratio = innerHeight / expected;
+      if (Math.abs(ratio - 2) < 0.01)
+        root.setAttribute("data-double-frame", "");
+      else if (Math.abs(ratio - 1) < 0.01)
+        root.removeAttribute("data-double-frame");
+    };
+    const later = () => {
+      clearTimeout(timer);
+      timer = setTimeout(measure, 140);
+    };
+    new ResizeObserver(later).observe(document.body);
+    window.addEventListener("resize", later);
+    later();
+  }
   function init() {
+    adaptFrame();
     applyTheme(getHost().theme);
     window.addEventListener("codex-proxy-themechange", (event) =>
       applyTheme(event.detail?.theme ?? getHost().theme),
@@ -527,8 +1043,70 @@
     for (const b of all("[data-panel]"))
       b.onclick = () => showPanel(b.dataset.panel);
     $("edit").onclick = () => edit();
+    for (const [k] of clients) {
+      const tag = node("small", null, "switchState");
+      tag.id = k + "State";
+      $(k).before(tag);
+    }
+    for (const [k] of groups) {
+      const count = node("small"),
+        message = node("span");
+      count.id = k + "Count";
+      message.id = k + "Error";
+      message.setAttribute("aria-live", "polite");
+      $(k).after(count, message);
+      $(k).setAttribute("aria-describedby", count.id + " " + message.id);
+    }
+    for (const [code, name] of Object.entries(names))
+      $("category").add(new Option(name, code));
+    for (const [code, name] of Object.entries(REASON_LABELS))
+      if (!code.startsWith("allowed_")) $("reason").add(new Option(name, code));
+    for (const b of all("[data-range]"))
+      b.onclick = () => {
+        if (state) {
+          range = b.dataset.range;
+          page = 0;
+          renderRange();
+        }
+      };
+    $("toggleFilters").onclick = () => filtersOpen($("filters").hidden);
+    for (const key of ["filter", "category", "reason", "search", "onlyReview"])
+      $(key).oninput = () => {
+        if (state) {
+          page = 0;
+          renderAudit();
+        }
+      };
+    $("resetFilters").onclick = () => {
+      resetFilters();
+      renderAudit();
+    };
+    $("merge").onclick = merge;
+    $("editor").oninput = (e) => {
+      if ($("draftSim").contains(e.target) || $("conflict").contains(e.target))
+        return;
+      $("result").textContent = "";
+      if (mergePlan) {
+        mergePlan = null;
+        $("diff").replaceChildren();
+        $("merge").textContent = "对比并合并";
+      }
+      dirty();
+    };
+    setInterval(() => {
+      if (
+        $("auto").checked &&
+        $("editor").hidden &&
+        !document.hidden &&
+        !$("confirm").open &&
+        !busy &&
+        !$("toolsSim").open &&
+        !$("filters").contains(document.activeElement) &&
+        !document.querySelector(".event[open]")
+      )
+        action(refresh);
+    }, 30000);
     $("refresh").onclick = () => action(refresh);
-    $("editor").oninput = dirty;
     $("save").onclick = save;
     $("restore").onclick = () => {
       const next = mode(state.initialConfig);
@@ -565,20 +1143,32 @@
           if (state.rulesLoadState === "ready") edit();
         }),
       );
-    $("filter").onchange = () => {
-      page = 0;
-      if (state) renderAudit();
-    };
     $("clear").onclick = () =>
       confirmAction(
-        "清空审计记录？",
-        "累计统计和最近命中将一并清空，策略不会改变",
-        "清空审计",
+        "重置统计与命中记录？",
+        "将清除全部 " +
+          format(state.audit.totalChecked) +
+          " 次受检统计和 " +
+          state.audit.recent.length +
+          " 条命中明细，包括其他时间范围与分类统计，无法撤销。策略与诊断计数保留",
+        "确认重置",
         () =>
           action(async () => {
-            Object.assign(state, await post("audit/clear"));
-            render();
-            notify("已清空审计");
+            await post("audit/clear");
+            resetFilters();
+            await refresh();
+            notify("统计与命中记录已重置");
+          }),
+      );
+    $("downgrade").onclick = () =>
+      confirmAction(
+        "准备回退到 v0.2.0？",
+        "仅在降级前执行。将删除已持久化的分类和时段统计并暂停写入至重启，累计审计、明细和策略保留。随后请停用实例再回退版本",
+        "移除新版统计",
+        () =>
+          action(async () => {
+            await post("insights/downgrade", { confirm: true });
+            await refresh();
           }),
       );
     const labels = ["Desktop", "CLI", "TUI", "Remote", "SDK", "裸 UA", "curl"];
@@ -602,6 +1192,7 @@
         body.xClientName = body.xclient;
         delete body.ua;
         delete body.xclient;
+        if (!$("editor").hidden) body.draft = draft();
         const reply = await post("simulate", body);
         const r = reply.result;
         $("result").textContent = [

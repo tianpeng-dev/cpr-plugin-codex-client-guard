@@ -45,6 +45,7 @@ pub fn registration() -> ManagementRegistration {
             post("api/rules"),
             post("api/rules/reload"),
             post("api/audit/clear"),
+            post("api/insights/downgrade"),
             post("api/simulate"),
         ],
         resources: ["web/index.html", "web/app.js", "web/app.css"]
@@ -148,6 +149,15 @@ async fn route(
         }
         ("POST", "api/rules") => update_rules(config, store, &call).await,
         ("POST", "api/rules/reload") => reload_rules(store, &call).await,
+        ("POST", "api/insights/downgrade") => {
+            if serde_json::from_slice::<serde_json::Value>(&call.payload).ok()
+                != Some(json!({"confirm":true}))
+            {
+                return Err(ApiError::invalid("请确认移除分类统计"));
+            }
+            store.insights().prepare_downgrade(&call.host).await?;
+            json_reply(&json!({"paused":true}))
+        }
         ("POST", "api/audit/clear") => clear_audit(store, &call).await,
         ("POST", "api/simulate") => simulate(config, store, &call).await,
         _ => Err(ApiError::new(404, "not_found", "未找到管理接口")),
@@ -168,7 +178,7 @@ async fn overview(
         "rulesVersion": rules.version,
         "rulesLoadState": rules.load_state,
         "rulesLastError": rules.last_error,
-        "audit": audit,
+        "audit": audit,"insights":store.insights().snapshot(&call.host).await,"reviewFlags":audit.recent.iter().map(crate::insights::review).collect::<Vec<_>>(),
         "health": health,
     }))
 }
@@ -261,7 +271,7 @@ async fn clear_audit(store: &GuardStore, call: &TypedCall<ManagementRequest>) ->
     let audit = store.clear_audit(&call.host).await?;
     let health = store.health_metrics().await;
     json_reply(&json!({
-        "audit": audit,
+        "audit": audit,"insights":store.insights().snapshot(&call.host).await,"reviewFlags":audit.recent.iter().map(crate::insights::review).collect::<Vec<_>>(),
         "health": health,
     }))
 }
@@ -269,6 +279,8 @@ async fn clear_audit(store: &GuardStore, call: &TypedCall<ManagementRequest>) ->
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SimulatePayload {
+    #[serde(default)]
+    draft: Option<PolicyPayload>,
     #[serde(default = "default_provider")]
     provider: String,
     #[serde(default = "default_account_kind")]
@@ -312,7 +324,19 @@ async fn simulate(
         .map_err(|err| ApiError::invalid(format!("模拟请求格式无效: {err}")))?;
     let rules = store.get_rules(&call.host).await;
 
-    let config = rules.config.as_ref().unwrap_or(config);
+    let draft = payload
+        .draft
+        .map(|p| -> Result<_, ApiError> {
+            Ok((
+                GuardConfig::from_value(&p.config).map_err(ApiError::invalid)?,
+                p.rules.validate_and_dedup().map_err(ApiError::invalid)?,
+            ))
+        })
+        .transpose()?;
+    let (config, dynamic) = draft
+        .as_ref()
+        .map(|(c, r)| (c, r))
+        .unwrap_or((rules.config.as_ref().unwrap_or(config), &rules.rules));
     let mut synthetic_headers = Vec::with_capacity(4);
     if !payload.user_agent.trim().is_empty() {
         synthetic_headers.push(MiddlewareHeader {
@@ -340,7 +364,16 @@ async fn simulate(
     }
     let signals = HeaderSignals::from_middleware_headers(&synthetic_headers);
 
-    let result = evaluate(signals, &payload.endpoint, config, &rules.rules);
+    let mut result = evaluate(
+        signals,
+        payload.endpoint.split('?').next().unwrap_or_default(),
+        config,
+        dynamic,
+    );
+    if synthetic_headers.is_empty() {
+        result.reason = "missing_request_context";
+        result.allowed = false;
+    }
 
     let (effective_action, scope_reason) = if !config.enabled {
         ("bypassed_disabled", "护盾总开关已关闭")
@@ -360,6 +393,10 @@ async fn simulate(
             "bypassed_non_oauth",
             "仅限制已确认的 OAuth 账号，API Key 上游放行",
         )
+    } else if synthetic_headers.is_empty()
+        && config.missing_context_policy == crate::config::FallbackPolicy::AllowAndWarn
+    {
+        ("bypassed_context", "入口请求头为空，放行并告警")
     } else if result.allowed {
         ("allowed", "命中允许规则")
     } else if config.dry_run {

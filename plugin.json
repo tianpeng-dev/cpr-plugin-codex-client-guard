@@ -3,7 +3,7 @@
   "name": "codex-client-guard",
   "displayName": "Codex 客户端护盾",
   "publisher": "tianpeng",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "按客户端特征保护 OpenAI OAuth 账号，支持请求完成审计与账号调度过滤",
   "license": "Apache-2.0",
   "author": "tianpeng-dev",
@@ -605,6 +605,54 @@
       "maximumRecords": 1,
       "maximumBytes": 196608,
       "maximumValueBytes": 196608,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "insights",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "start",
+          "last",
+          "total",
+          "minutes"
+        ],
+        "properties": {
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxItems": 28
+          },
+          "minutes": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "maxItems": 29
+            },
+            "maxItems": 1440
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 1,
+      "maximumBytes": 262144,
+      "maximumValueBytes": 262144,
       "migratesFrom": []
     }
   ]

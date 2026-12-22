@@ -86,7 +86,7 @@ fn sample_runtime_account(
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
-    assert_eq!(parsed.version.to_string(), "0.2.0");
+    assert_eq!(parsed.version.to_string(), "0.3.0");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -656,6 +656,22 @@ impl MockHost {
                 .await
                 .unwrap();
             }
+            gateway_plugin_sdk::call::host::STATE_DELETE => {
+                let req: gateway_plugin_sdk::call::host::StateDeleteRequest =
+                    serde_json::from_value(params).unwrap();
+                let key = (req.namespace, req.key);
+                assert_eq!(self.state.get(&key).unwrap().1, req.expected_version);
+                self.state.remove(&key);
+                write_frame(
+                    &mut self.writer,
+                    &Frame::control(Message::Result {
+                        id: cb_id,
+                        result: json!({"deleted":true}),
+                    }),
+                )
+                .await
+                .unwrap();
+            }
             STATE_PUT => {
                 let req: StatePutRequest = serde_json::from_value(params).unwrap();
                 let key = (req.namespace, req.key);
@@ -1136,5 +1152,122 @@ async fn old_audit_counts_are_preserved_once() {
     assert_eq!(state["audit"]["totalAllowed"], 91);
     assert_eq!(state["audit"]["totalDryRun"], 3);
     assert_eq!(h.overview(7).await["audit"], state["audit"]);
+    h.shutdown(task).await;
+}
+
+impl MockHost {
+    async fn manage(&mut self, id: u64, path: &str, body: Value) -> (u16, Value) {
+        let frame=self.call(id,"management.handle",Stage::Management,None,json!({"method":"POST","path":path,"headers":[],"query":"","content_type":"application/json"}),serde_json::to_vec(&body).unwrap()).await;
+        let Message::Result { result, .. } = frame.message else {
+            panic!("management failed")
+        };
+        (
+            serde_json::from_value::<ManagementResponse>(result)
+                .unwrap()
+                .status,
+            serde_json::from_slice(&frame.payload).unwrap(),
+        )
+    }
+}
+#[tokio::test]
+async fn draft_preview_isolated_and_empty_context_matches_runtime() {
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    let o = h.overview(1).await;
+    let mut draft = json!({"config":o["config"],"rules":o["rules"],"expectedVersion":null});
+    draft["config"]["dryRun"] = json!(false);
+    draft["config"]["allowDesktop"] = json!(false);
+    let (code, preview) = h
+        .manage(
+            3,
+            "api/simulate",
+            json!({"draft":draft,"userAgent":REAL_WINDOWS_DESKTOP_UA}),
+        )
+        .await;
+    assert_eq!(code, 200);
+    assert_eq!(preview["effectiveAction"], "blocked");
+    assert_eq!(
+        h.manage(5, "api/simulate", json!({})).await.1["effectiveAction"],
+        "bypassed_context"
+    );
+    draft["rules"]["extraAllowedUaPrefixes"] = json!(["Codex"]);
+    assert_eq!(
+        h.manage(7, "api/simulate", json!({"draft":draft})).await.0,
+        400
+    );
+    let after = h.overview(9).await;
+    for k in ["rulesVersion", "config", "rules", "audit", "reviewFlags"] {
+        assert_eq!(after[k], o[k]);
+    }
+    assert!(h.state.is_empty());
+    assert_eq!(h.auth_calls, 0);
+    h.shutdown(task).await;
+}
+#[tokio::test]
+async fn segmented_history_session_review_and_reset() {
+    let (mut h, task) = MockHost::start(GuardConfig {
+        allow_desktop: false,
+        ..Default::default()
+    })
+    .await;
+    h.seed();
+    h.observe(1, REAL_WINDOWS_DESKTOP_UA, "acct", "generate")
+        .await;
+    h.observe(3, "curl/8", "acct", "generate").await;
+    h.observe(5, "codex_cli_rs/0.179.0", "acct", "generate")
+        .await;
+    let o = h.overview(7).await;
+    assert_eq!(
+        o["insights"]["session"]["clients"]["desktop"],
+        json!([0, 1, 0, 1])
+    );
+    assert_eq!(o["insights"]["day"]["review"], 1);
+    assert_eq!(o["reviewFlags"], json!([false, true]));
+    assert_eq!(o["insights"]["history"]["totalChecked"], 3);
+    let saved = h.state.clone();
+    let packed = saved
+        .get(&("insights".into(), "current".into()))
+        .unwrap()
+        .0
+        .to_string();
+    assert!(!packed.contains("Codex") && !packed.contains("curl"));
+    h.shutdown(task).await;
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    h.state = saved;
+    h.seed();
+    let o = h.overview(1).await;
+    assert_eq!(o["insights"]["session"]["totalChecked"], 0);
+    assert_eq!(o["insights"]["day"]["totalChecked"], 3);
+    h.observe(3, REAL_WINDOWS_DESKTOP_UA, "acct", "generate")
+        .await;
+    let o = h.overview(5).await;
+    assert_eq!(o["insights"]["day"]["totalChecked"], 4);
+    assert_eq!(o["insights"]["session"]["totalAllowed"], 1);
+    assert_eq!(h.manage(7, "api/audit/clear", json!({})).await.0, 200);
+    let reset = h.overview(9).await;
+    assert_eq!(reset["audit"]["totalChecked"], 0);
+    assert_eq!(reset["insights"]["history"]["totalChecked"], 0);
+    assert!(reset["audit"]["recent"].as_array().unwrap().is_empty());
+    h.shutdown(task).await;
+}
+#[tokio::test]
+async fn downgrade_keeps_audit_and_does_not_recreate_namespace() {
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    h.seed();
+    h.observe(1, "curl/8", "acct", "generate").await;
+    assert_eq!(
+        h.manage(3, "api/insights/downgrade", json!({})).await.0,
+        400
+    );
+    assert_eq!(
+        h.manage(5, "api/insights/downgrade", json!({"confirm":true}))
+            .await
+            .0,
+        200
+    );
+    h.observe(7, "curl/8", "acct", "generate").await;
+    let o = h.overview(9).await;
+    assert_eq!(o["audit"]["totalChecked"], 2);
+    assert_eq!(o["insights"]["paused"], true);
+    assert!(!h.state.contains_key(&("insights".into(), "current".into())));
     h.shutdown(task).await;
 }

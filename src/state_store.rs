@@ -181,6 +181,7 @@ struct Flagged {
 
 #[derive(Default)]
 struct InnerStore {
+    insights: crate::insights::Insights,
     allowed: AtomicU64,
     filtered_schedules: AtomicU64,
     flagged: StdMutex<Flagged>,
@@ -204,6 +205,9 @@ pub struct GuardStore {
 }
 
 impl GuardStore {
+    pub fn insights(&self) -> &crate::insights::Insights {
+        &self.inner.insights
+    }
     pub fn record_filtered(&self) {
         self.inner
             .filtered_schedules
@@ -236,7 +240,8 @@ impl GuardStore {
         self.inner.log_dropped_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub async fn record_allowed(&self, host: &HostClient) {
+    pub async fn record_allowed(&self, host: &HostClient, category: &str) {
+        self.insights().record(category, None, false);
         self.inner.allowed.fetch_add(1, Ordering::Relaxed);
         self.maybe_flush(host).await;
     }
@@ -248,6 +253,11 @@ impl GuardStore {
     pub async fn record_flagged(&self, host: &HostClient, event: AuditEvent) {
         {
             let mut pending = self.flagged();
+            self.insights().record(
+                &event.category,
+                Some(event.action),
+                crate::insights::review(&event),
+            );
             match event.action {
                 AuditAction::DryRun => pending.dry_run += 1,
                 AuditAction::Blocked => pending.blocked += 1,
@@ -430,7 +440,9 @@ impl GuardStore {
 
     pub async fn clear_audit(&self, host: &HostClient) -> Result<AuditSnapshot, PluginFault> {
         let mut base = self.inner.audit_base.lock().await;
-        self.flush(host, &mut base, true).await?;
+        self.insights()
+            .reset(host, self.flush(host, &mut base, true))
+            .await?;
         Ok(self.pending())
     }
 
@@ -581,7 +593,7 @@ pub enum SaveRulesError {
     Host(PluginFault),
 }
 
-async fn state_get(
+pub(crate) async fn state_get(
     host: &HostClient,
     namespace: &str,
     key: &str,
@@ -603,7 +615,7 @@ async fn state_get(
         .map_err(|_| PluginFault::new(ErrorCode::Fault, "invalid state_get response"))
 }
 
-async fn state_put(
+pub(crate) async fn state_put(
     host: &HostClient,
     namespace: &str,
     key: &str,

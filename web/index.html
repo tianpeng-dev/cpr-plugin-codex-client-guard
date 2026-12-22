@@ -54,9 +54,19 @@
               </button>
             </div>
           </header>
+          <div class="bar periods">
+            <div class="tabs" role="group" aria-label="统计范围">
+              <button data-range="session" aria-pressed="true">本次启动</button
+              ><button data-range="day">最近 24 小时</button
+              ><button data-range="history">历史累计</button>
+            </div>
+            <label class="auto"
+              ><input type="checkbox" id="auto" />每 30 秒刷新</label
+            >
+          </div>
           <dl class="metrics">
             <div>
-              <dt>累计受检</dt>
+              <dt>受检次数</dt>
               <dd id="totalChecked">—</dd>
             </div>
             <div>
@@ -72,32 +82,76 @@
               <dd id="totalBlocked">—</dd>
             </div>
           </dl>
+          <div class="bar meta">
+            <span id="period"></span><span id="fresh"></span>
+          </div>
           <div class="clients" id="summary" aria-label="当前客户端策略"></div>
+          <button class="review" id="reviewAlert" hidden></button>
+          <p id="coverage" hidden class="warn"></p>
+          <details id="distribution">
+            <summary>客户端分布 <small id="distributionNote"></small></summary>
+            <div id="breakdown"></div>
+            <p id="legend"></p>
+          </details>
         </div>
-        <section class="panel">
+        <section class="panel" id="records">
           <header class="bar">
-            <h2>命中记录</h2>
+            <h2 tabindex="-1" id="recordHeading">命中记录</h2>
             <div class="actions">
               <select id="filter" aria-label="筛选命中记录">
                 <option value="">全部记录</option>
                 <option value="dry_run">影子命中</option>
                 <option value="blocked">策略拒绝</option>
               </select>
-              <button id="clear" class="quiet" disabled>清空审计</button>
+              <button
+                class="quiet"
+                id="toggleFilters"
+                aria-expanded="false"
+                aria-controls="filters"
+              >
+                筛选
+              </button>
             </div>
           </header>
+          <div class="actions" id="filters" hidden>
+            <select id="category" aria-label="客户端类别">
+              <option value="">全部客户端</option>
+            </select>
+            <select id="reason" aria-label="命中原因">
+              <option value="">全部原因</option>
+            </select>
+            <input
+              id="search"
+              placeholder="搜索 User-Agent"
+              aria-label="搜索 User-Agent"
+              maxlength="256"
+            />
+            <label class="auto"
+              ><input type="checkbox" id="onlyReview" />仅待复核</label
+            >
+            <button id="resetFilters" class="quiet">重置筛选</button>
+          </div>
+          <div id="reasons" class="presets" hidden></div>
           <div id="audit"></div>
           <footer id="auditFoot" class="bar" hidden></footer>
         </section>
-        <section class="panel tools">
+        <section class="panel tools" id="tools">
           <details id="diagnostics">
             <summary>运行诊断 <span id="health"></span></summary>
             <dl id="stats" class="stats"></dl>
             <p id="healthNote"></p>
+            <details id="maintenance">
+              <summary>更多操作</summary>
+              <div class="actions">
+                <button id="clear" class="danger" disabled>
+                  重置统计与命中记录</button
+                ><button id="downgrade" class="quiet">准备回退旧版</button>
+              </div>
+            </details>
           </details>
           <details id="toolsSim">
             <summary>规则模拟器</summary>
-            <p>使用已保存的策略，不发送推理请求</p>
+            <p id="simulationScope">使用已保存的策略，不发送推理请求</p>
             <div class="presets" id="presets"></div>
             <div class="grid">
               <label
@@ -147,10 +201,7 @@
             <h2>编辑策略</h2>
             <p id="revision"></p>
           </div>
-          <div class="actions">
-            <button id="cancel">取消</button
-            ><button id="save" class="primary" disabled>保存策略</button>
-          </div>
+          <button id="reload" class="quiet">重新载入策略</button>
         </header>
         <div class="panel">
           <h3>运行模式</h3>
@@ -171,7 +222,7 @@
             ><button data-panel="lists">UA 前缀</button
             ><button data-panel="advanced">高级设置</button>
           </nav>
-          <div id="access"></div>
+          <div id="access" class="switchGrid"></div>
           <div id="lists" hidden>
             <p>
               每行一个前缀，忽略大小写，每组最多 64
@@ -194,8 +245,8 @@
               </label>
             </div>
             <details id="staticRules">
-              <summary>静态前缀</summary>
-              <p>从原有插件配置继承，与上方名单一起生效</p>
+              <summary id="staticTitle">静态前缀</summary>
+              <p>初始化时从宿主继承，与上方名单一起生效</p>
               <div class="grid">
                 <label
                   >静态放行<textarea id="staticAllow" rows="4"></textarea>
@@ -207,7 +258,7 @@
             </details>
           </div>
           <div id="advanced" hidden>
-            <div id="checks"></div>
+            <div id="checks" class="switchGrid"></div>
             <label class="setting"
               ><span
                 >入口请求头为空<small>内部任务和未知账号始终放行</small></span
@@ -220,14 +271,28 @@
             <button id="restore" class="quiet" hidden>恢复宿主配置</button>
           </div>
         </div>
-        <div class="bar meta">
-          <span id="dirty" role="status"></span
-          ><button id="reload" class="quiet">重新载入策略</button>
+        <div class="panel tools" id="draftSim"></div>
+        <div class="panel" id="conflict" hidden>
+          <h3>策略已在其他页面更新</h3>
+          <p>草稿仍在此页。对比后合并至最新版本，再保存生效</p>
+          <div id="diff"></div>
+          <button id="merge">对比并合并</button>
         </div>
+        <footer class="bar panel" id="commit">
+          <div>
+            <span id="dirty" role="status"></span
+            ><button id="errors" hidden class="danger quiet">检查前缀</button>
+          </div>
+          <div class="actions">
+            <button id="cancel">取消</button
+            ><button id="save" class="primary" disabled>保存策略</button>
+          </div>
+        </footer>
       </section>
       <dialog id="confirm" aria-labelledby="question">
         <h2 id="question"></h2>
         <p id="impact"></p>
+        <div id="assessment"></div>
         <div class="actions">
           <button id="no">返回</button
           ><button class="primary" id="yes">确认</button>

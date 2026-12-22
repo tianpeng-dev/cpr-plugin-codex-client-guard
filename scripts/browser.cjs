@@ -32,6 +32,7 @@ for (const [key, option] of Object.entries(
         totalDryRun: 9,
         recent: Array.from({ length: 9 }, () => ({
           userAgent: "<b>Client/6",
+          category: "unknown",
           action: "dry_run",
           reason: "unrecognized_client",
           timestampMs: 1700000000000,
@@ -39,6 +40,26 @@ for (const [key, option] of Object.entries(
       },
       health: {},
     };
+    const sample = {
+      totalChecked: 12,
+      totalAllowed: 3,
+      totalDryRun: 9,
+      totalBlocked: 0,
+      review: 1,
+      clients: { desktop: [3, 0, 0, 0], unknown: [0, 9, 0, 1] },
+    };
+    data.insights = {
+      healthy: true,
+      boot: 1,
+      start: 1,
+      last: 1700000000000,
+      dayStart: 1,
+      since: 1,
+      session: sample,
+      day: sample,
+      history: sample,
+    };
+    data.reviewFlags = [true, ...Array(8).fill(false)];
     await page.exposeFunction("bridgeTest", ({ method, path, body }) => {
       let result = data,
         status = 200;
@@ -61,7 +82,22 @@ for (const [key, option] of Object.entries(
           rulesVersion: null,
           rules: { extraAllowedUaPrefixes: [], extraBlockedUaPrefixes: [] },
         });
+      } else if (path === "api/rules/reload") {
+        result = {};
+      } else if (path === "api/simulate") {
+        assert.equal(JSON.parse(body).draft.config.allowSdk, true);
+        result = {
+          scopeReason: "草稿已测试",
+          result: { reason: "allowed_codex_client" },
+        };
       } else if (path === "api/audit/clear") {
+        Object.assign(sample, {
+          totalChecked: 0,
+          totalAllowed: 0,
+          totalDryRun: 0,
+          review: 0,
+          clients: {},
+        });
         data.audit = {
           totalChecked: 0,
           totalAllowed: 0,
@@ -95,10 +131,49 @@ for (const [key, option] of Object.entries(
     await page.getByText("下一页").click();
     assert.equal(await page.locator(".event").count(), 1);
     assert.equal(await page.locator(".details b").count(), 0);
+    await click("#reviewAlert");
+    assert.equal(await page.locator(".event").count(), 1);
+    await click("#resetFilters");
+    await page.fill("#search", "missing");
+    assert.equal(await page.locator(".event").count(), 0);
+    await click("#resetFilters");
+    await click("#distribution summary");
+    await click('[aria-label="查看 Desktop 命中记录"]');
+    assert.equal(await page.locator(".event").count(), 0);
+    await click("#resetFilters");
+    for (const width of [320, 360, 390, 640, 768, 980]) {
+      await page.setViewportSize({ width, height: 740 });
+      assert(
+        await page.evaluate(
+          () =>
+            document.documentElement.scrollWidth <= innerWidth &&
+            document.querySelector("#edit").getBoundingClientRect().right <=
+              innerWidth,
+        ),
+      );
+    }
     await click("#edit");
     await click("#allowSdk");
+    await click("#toolsSim summary");
+    await click("#test");
+    await page.getByText(/草稿已测试/).waitFor();
+    assert.equal(data.config.allowSdk, false);
     await click("[data-panel=lists]");
+    for (const invalid of [
+      "ab",
+      "Codex",
+      "App1/\napp1/",
+      "test\tbad",
+      "超".repeat(44),
+      "Client/\n".repeat(65),
+    ]) {
+      await page.fill("#extraAllowedUaPrefixes", invalid);
+      assert(await page.isDisabled("#save"));
+    }
     await page.fill("#extraAllowedUaPrefixes", "Local/");
+    await page.fill("#extraBlockedUaPrefixes", "Loc");
+    await page.getByText(/完全被覆盖/).waitFor();
+    await page.fill("#extraBlockedUaPrefixes", "");
     await page.evaluate(() =>
       window.dispatchEvent(
         new CustomEvent("codex-proxy-themechange", {
@@ -114,6 +189,7 @@ for (const [key, option] of Object.entries(
     await click("#edit");
     await click('[value="enforce"]');
     await click("#save");
+    assert.match(await page.innerText("#assessment"), /待复核 1/);
     await click("#no");
     assert(data.config.dryRun);
     await page.setViewportSize({ width: 360, height: 740 });
@@ -123,18 +199,29 @@ for (const [key, option] of Object.entries(
         () => document.documentElement.scrollWidth <= innerWidth,
       ),
     );
+    await click("[data-panel=lists]");
+    await page.fill("#extraAllowedUaPrefixes", "Mine/");
+    data.rules.extraAllowedUaPrefixes = ["Remote/"];
     data.rulesVersion = 2;
+    data.config.allowRemote = false;
     await click("#save");
-    await click("#yes");
-    await page.getByText("版本冲突").waitFor();
+    await page.getByText(/版本冲突 · 草稿已保留/).waitFor();
+    assert(await page.isDisabled("#save"));
+    await click("#merge");
+    await page.locator("#diff select").selectOption("draft");
+    await page.getByText("合并到草稿", { exact: true }).click();
+    assert.equal(await page.inputValue("#extraAllowedUaPrefixes"), "Mine/");
+    assert(!(await page.isChecked("#allowRemote")));
     assert(await page.isChecked('[value="enforce"]'));
     await click("#cancel");
     await click("#yes");
     await ready();
+    await click("#diagnostics > summary");
+    await click("#maintenance summary");
     await click("#clear");
     await click("#yes");
     await page.getByText("暂无命中记录").waitFor();
-    assert.deepEqual(data.rules.extraAllowedUaPrefixes, ["Local/"]);
+    assert.deepEqual(data.rules.extraAllowedUaPrefixes, ["Remote/"]);
     await click("#edit");
     await click("[data-panel=advanced]");
     await click("#restore");
@@ -145,6 +232,22 @@ for (const [key, option] of Object.entries(
     await ready();
     assert.equal(data.rulesVersion, null);
     assert.equal(data.config.allowSdk, config.allowSdk);
+    // Simulate the double-sized iframe seen in narrow Chromium viewports.
+    await page.evaluate(() => {
+      const frame = document.createElement("iframe");
+      frame.width = 716;
+      frame.height = 2400;
+      frame.src = location.href;
+      document.body.replaceChildren(frame);
+    });
+    const inside = page.frameLocator("iframe");
+    await inside.locator("#edit:enabled").waitFor();
+    await inside.locator("html").evaluate((el) => {
+      el.style.setProperty("--plugin-viewport-height", "1200px");
+      window.dispatchEvent(new Event("resize"));
+    });
+    await inside.locator("html[data-double-frame]").waitFor({ state: "attached" });
+    assert(await inside.locator("#edit").evaluate((el) => el.getBoundingClientRect().right <= 358));
     assert.deepEqual(errors, []);
     console.log("Chrome checks passed");
   } finally {
