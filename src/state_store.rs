@@ -1,3 +1,4 @@
+//! 持久化完整策略并合并审计增量
 use std::{
     collections::VecDeque,
     sync::{
@@ -17,7 +18,40 @@ use gateway_plugin_sdk::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::config::DynamicRules;
+use crate::config::{DynamicRules, GuardConfig};
+
+const POLICY_NAMESPACE: &str = "policy";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    config: GuardConfig,
+    rules: DynamicRules,
+}
+
+async fn read_policy(
+    host: &HostClient,
+) -> Result<(Option<GuardConfig>, DynamicRules, Option<u64>), String> {
+    let failure = |err: PluginFault| format!("读取策略失败，{}", err.message);
+    if let Some(record) = state_get(host, POLICY_NAMESPACE, CURRENT_STATE_KEY)
+        .await
+        .map_err(failure)?
+        .record
+    {
+        let policy: Policy =
+            serde_json::from_value(record.value).map_err(|_| "已保存策略格式无效")?;
+        return Ok((
+            Some(policy.config.validated()?),
+            policy.rules.validate_and_dedup()?,
+            Some(record.version),
+        ));
+    }
+    // 旧规则的版本号只在旧命名空间有效
+    let (rules, _) = read_document::<DynamicRules>(host, RULES_NAMESPACE)
+        .await
+        .map_err(failure)?;
+    Ok((None, rules.validate_and_dedup()?, None))
+}
 
 pub const AUDIT_NAMESPACE: &str = "audit";
 pub const RULES_NAMESPACE: &str = "rules";
@@ -70,6 +104,7 @@ pub enum RulesLoadState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RulesSnapshot {
+    pub config: Option<GuardConfig>,
     pub rules: DynamicRules,
     pub version: Option<u64>,
     pub load_state: RulesLoadState,
@@ -80,6 +115,7 @@ pub struct RulesSnapshot {
 #[serde(rename_all = "camelCase")]
 pub struct HealthMetrics {
     pub rules_load_state: RulesLoadState,
+    pub filtered_schedules: u64,
     pub rules_last_error: Option<String>,
     pub account_lookup_ok: u64,
     pub account_lookup_fail: u64,
@@ -92,6 +128,7 @@ pub struct HealthMetrics {
 }
 
 struct RulesMemory {
+    config: Option<GuardConfig>,
     retry_after: u64,
     state: RulesLoadState,
     version: Option<u64>,
@@ -103,6 +140,7 @@ impl Default for RulesMemory {
     fn default() -> Self {
         Self {
             state: RulesLoadState::Uninitialized,
+            config: None,
             retry_after: 0,
             version: None,
             rules: DynamicRules::default(),
@@ -115,6 +153,7 @@ impl RulesMemory {
     fn snapshot(&self) -> RulesSnapshot {
         RulesSnapshot {
             rules: self.rules.clone(),
+            config: self.config.clone(),
             version: self.version,
             load_state: self.state,
             last_error: self.last_error.clone(),
@@ -142,6 +181,7 @@ struct Flagged {
 #[derive(Default)]
 struct InnerStore {
     allowed: AtomicU64,
+    filtered_schedules: AtomicU64,
     flagged: StdMutex<Flagged>,
     audit_base: Mutex<Option<AuditBase>>,
     next_flush: AtomicU64,
@@ -163,6 +203,12 @@ pub struct GuardStore {
 }
 
 impl GuardStore {
+    pub fn record_filtered(&self) {
+        self.inner
+            .filtered_schedules
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn record_account_lookup_ok(&self) {
         self.inner.account_lookup_ok.fetch_add(1, Ordering::Relaxed);
     }
@@ -261,13 +307,11 @@ impl GuardStore {
                 return current.snapshot();
             }
         }
-        let result = read_document::<DynamicRules>(host, RULES_NAMESPACE)
-            .await
-            .map_err(|err| format!("宿主读取动态规则失败: {}", err.message))
-            .and_then(|(rules, version)| rules.validate_and_dedup().map(|r| (r, version)));
+        let result = read_policy(host).await;
         let mut guard = self.inner.rules.write().await;
         match result {
-            Ok((rules, version)) => {
+            Ok((config, rules, version)) => {
+                guard.config = config;
                 guard.rules = rules;
                 guard.version = version;
                 guard.state = RulesLoadState::Ready;
@@ -286,23 +330,27 @@ impl GuardStore {
     }
 
     /// True optimistic concurrency CAS: uses the caller-supplied `expected_version` directly.
-    pub async fn save_rules(
+    pub async fn save_policy(
         &self,
         host: &HostClient,
         expected_version: Option<u64>,
+        config: GuardConfig,
         rules: DynamicRules,
     ) -> Result<RulesSnapshot, SaveRulesError> {
         let validated = rules
             .validate_and_dedup()
             .map_err(SaveRulesError::Validation)?;
-        let value = serde_json::to_value(&validated).map_err(|_| {
-            SaveRulesError::Host(PluginFault::new(ErrorCode::Fault, "encode error"))
-        })?;
+        let config = config.validated().map_err(SaveRulesError::Validation)?;
+        let value = serde_json::to_value(Policy {
+            config: config.clone(),
+            rules: validated.clone(),
+        })
+        .map_err(|_| SaveRulesError::Host(PluginFault::new(ErrorCode::Fault, "encode error")))?;
 
         let _load_guard = self.inner.rules_load_lock.lock().await;
         let put = state_put(
             host,
-            RULES_NAMESPACE,
+            POLICY_NAMESPACE,
             CURRENT_STATE_KEY,
             value,
             expected_version,
@@ -311,6 +359,7 @@ impl GuardStore {
         .map_err(SaveRulesError::Host)?;
 
         let mut guard = self.inner.rules.write().await;
+        guard.config = Some(config);
         guard.rules = validated;
         guard.version = Some(put.version);
         guard.state = RulesLoadState::Ready;
@@ -342,6 +391,7 @@ impl GuardStore {
         let rules_guard = self.inner.rules.read().await;
         HealthMetrics {
             rules_load_state: rules_guard.state,
+            filtered_schedules: self.inner.filtered_schedules.load(Ordering::Relaxed),
             rules_last_error: rules_guard.last_error.clone(),
             account_lookup_ok: self.inner.account_lookup_ok.load(Ordering::Relaxed),
             account_lookup_fail: self.inner.account_lookup_fail.load(Ordering::Relaxed),

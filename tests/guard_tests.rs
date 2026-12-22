@@ -1,3 +1,4 @@
+//! 验证客户端识别、调度、观察及管理接口
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use cpr_plugin_codex_client_guard::{
@@ -20,11 +21,7 @@ use gateway_plugin_sdk::{
             StateRecord,
         },
         management::{ManagementRequest, ManagementResponse},
-        middleware::{
-            HANDLE_METHOD, MiddlewareBodyFraming, MiddlewareBodyHandle, MiddlewareHeader,
-            MiddlewareMount, MiddlewareNextRequest, MiddlewareNextResponse, MiddlewareRequestBody,
-            MiddlewareRequestHead, MiddlewareTransport, NEXT_METHOD,
-        },
+        middleware::MiddlewareHeader,
     },
     client::{PluginSession, SessionConfig, SessionError, read_frame, write_frame},
 };
@@ -89,7 +86,7 @@ fn sample_runtime_account(
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
-    assert_eq!(parsed.version.to_string(), "0.1.1");
+    assert_eq!(parsed.version.to_string(), "0.2.0");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -427,7 +424,7 @@ struct MockHost {
     writer: WriteHalf<DuplexStream>,
     accounts: HashMap<String, AuthRuntimeAccount>,
     state: HashMap<(String, String), (Value, u64)>,
-    next_calls: usize,
+
     auth_calls: usize,
     log_calls: usize,
     fail_auth_lookup: bool,
@@ -495,7 +492,7 @@ impl MockHost {
                 writer,
                 accounts: HashMap::new(),
                 state: HashMap::new(),
-                next_calls: 0,
+
                 auth_calls: 0,
                 log_calls: 0,
                 fail_auth_lookup: false,
@@ -514,8 +511,10 @@ impl MockHost {
         payload: Vec<u8>,
     ) -> Frame {
         // Protocol v7: host-initiated call ids must be odd and strictly increasing.
-        let head = (method == HANDLE_METHOD)
-            .then(|| serde_json::from_value::<MiddlewareRequestHead>(params.clone()).unwrap());
+        let req_id = params["request_id"]
+            .as_str()
+            .or(params["data"]["request_id"].as_str())
+            .map(String::from);
         write_frame(
             &mut self.writer,
             &Frame {
@@ -530,11 +529,11 @@ impl MockHost {
                         incarnation: "inc-1".to_owned(),
                         stage,
                         timeout_ms: 1_000,
-                        resource_stream: method == HANDLE_METHOD,
+                        resource_stream: false,
                         resource_scope_id: format!("scope-{id}"),
-                        request_id: head.as_ref().map(|h| h.request_id.clone()),
-                        attempt_id: head.as_ref().map(|_| format!("att-{id}")),
-                        account_id: head.and_then(|h| h.account_id),
+                        request_id: req_id,
+                        attempt_id: (stage == Stage::Scheduling).then(|| format!("att-{id}")),
+                        account_id: None,
                         credential_revision: None,
                     },
                     params,
@@ -545,20 +544,7 @@ impl MockHost {
         .await
         .unwrap();
 
-        if method == HANDLE_METHOD {
-            write_frame(
-                &mut self.writer,
-                &Frame::control(Message::Credit {
-                    id,
-                    bytes: 65536,
-                    frames: 8,
-                }),
-            )
-            .await
-            .unwrap();
-        }
         tokio::time::timeout(Duration::from_secs(3), async {
-            let mut initial = None;
             loop {
                 let frame = read_frame(&mut self.reader).await.unwrap();
 
@@ -588,18 +574,7 @@ impl MockHost {
                         id: response_id, ..
                     } => {
                         assert_eq!(response_id, id);
-                        if method != HANDLE_METHOD || matches!(frame.message, Message::Error { .. })
-                        {
-                            return frame;
-                        }
-                        assert!(initial.replace(frame).is_none());
-                    }
-                    Message::End {
-                        id: stream_id,
-                        error: None,
-                    } => {
-                        assert_eq!(stream_id, id);
-                        return initial.expect("end without result");
+                        return frame;
                     }
                     other => panic!("unexpected frame from plugin: {other:?}"),
                 }
@@ -657,40 +632,6 @@ impl MockHost {
                     .await
                     .unwrap();
                 }
-            }
-            NEXT_METHOD => {
-                self.next_calls += 1;
-                let next_req: MiddlewareNextRequest = serde_json::from_value(params)
-                    .expect("host.middleware.next params must be valid");
-                assert_eq!(
-                    next_req.body,
-                    MiddlewareRequestBody::Preserve,
-                    "plugin must preserve body without reading or modifying it"
-                );
-                assert!(payload.is_empty());
-                let reply = MiddlewareNextResponse {
-                    response: format!("resp-{cb_id}"),
-                    metadata: None,
-                    protocol: "openai_responses".to_owned(),
-                    status: 200,
-                    headers: Vec::new(),
-                    body: Some(MiddlewareBodyHandle {
-                        handle: format!("body-{cb_id}"),
-                        framing: MiddlewareBodyFraming::JsonDocument,
-                    }),
-                };
-                write_frame(
-                    &mut self.writer,
-                    &Frame {
-                        message: Message::Result {
-                            id: cb_id,
-                            result: serde_json::to_value(reply).unwrap(),
-                        },
-                        payload: Vec::new(),
-                    },
-                )
-                .await
-                .unwrap();
             }
             STATE_GET => {
                 let req: StateGetRequest = serde_json::from_value(params).unwrap();
@@ -780,34 +721,6 @@ impl MockHost {
     }
 }
 
-fn attempt_head(
-    provider: Option<&str>,
-    account_id: Option<&str>,
-    operation: &str,
-    endpoint: &str,
-    transport: MiddlewareTransport,
-) -> MiddlewareRequestHead {
-    MiddlewareRequestHead {
-        body_omitted: true,
-        settings_sources: json!({}),
-        settings: Value::Null,
-        request_id: "req-1".to_owned(),
-        client_key_id: "ck_test".to_owned(),
-        account_group_ids: vec!["grp-1".to_owned()],
-        mount: MiddlewareMount::Attempt,
-        attempt_index: Some(1),
-        operation: operation.to_owned(),
-        protocol: "openai_responses".to_owned(),
-        endpoint: endpoint.to_owned(),
-        transport,
-        provider: provider.map(str::to_owned),
-        model: Some("gpt-5.4".to_owned()),
-        account_id: account_id.map(str::to_owned),
-        // Intentionally empty, matching real CPR attempt-stage host behavior!
-        headers: Vec::new(),
-    }
-}
-
 fn request_context(headers: Vec<MiddlewareHeader>) -> RequestContext {
     RequestContext {
         method: "POST".to_owned(),
@@ -817,224 +730,6 @@ fn request_context(headers: Vec<MiddlewareHeader>) -> RequestContext {
         peer_addr: Some("127.0.0.1:45678".to_owned()),
         client_ip: Some("223.166.68.125".to_owned()),
     }
-}
-
-#[tokio::test]
-async fn integration_attempt_reads_request_context_headers_and_enforces_oauth_only() {
-    let (mut host, task) = MockHost::start(GuardConfig::default()).await;
-    host.accounts.insert(
-        "acct-oauth".to_owned(),
-        sample_runtime_account("acct-oauth", "openai", "oauth"),
-    );
-    host.accounts.insert(
-        "acct-apikey".to_owned(),
-        sample_runtime_account("acct-apikey", "openai", "api_key"),
-    );
-
-    // 1. Real Windows Codex Desktop UA in RequestContext + EMPTY MiddlewareRequestHead.headers -> ALLOWED
-    let frame = host
-        .call(
-            1,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr(
-                "user-agent",
-                REAL_WINDOWS_DESKTOP_UA,
-            )])),
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-oauth"),
-                "generate",
-                "/v1/responses",
-                MiddlewareTransport::HttpSse,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(frame.message, Message::Result { id: 1, .. }));
-    assert_eq!(host.next_calls, 1);
-    assert_eq!(host.auth_calls, 1);
-
-    // 2. Non-Codex client (`curl/8.7.1`) on OpenAI OAuth -> native ErrorCode::Rejected (HTTP 403), NO next call!
-    //    Each attempt rechecks the selected authentication kind.
-    let frame = host
-        .call(
-            3,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-oauth"),
-                "generate",
-                "/v1/responses",
-                MiddlewareTransport::HttpJson,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    match frame.message {
-        Message::Error { id: 3, error } => {
-            assert_eq!(error.code, ErrorCode::Rejected);
-            assert!(error.message.contains("unrecognized_client"));
-        }
-        other => panic!("expected ErrorCode::Rejected, got {other:?}"),
-    }
-    assert_eq!(host.next_calls, 1, "blocked request must NOT invoke next");
-    assert_eq!(host.auth_calls, 2);
-    assert_eq!(host.log_calls, 1);
-
-    // 3. Non-Codex client (`curl/8.7.1`) on OpenAI API Key account -> ALLOWED unconditionally.
-    let frame = host
-        .call(
-            5,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-apikey"),
-                "generate",
-                "/v1/responses",
-                MiddlewareTransport::HttpJson,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(frame.message, Message::Result { id: 5, .. }));
-    assert_eq!(host.next_calls, 2);
-    assert_eq!(host.auth_calls, 3);
-
-    // 4. Non-OpenAI provider (`antigravity`) -> skipped completely without calling AUTH_GET_RUNTIME!
-    let frame = host
-        .call(
-            7,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
-            serde_json::to_value(attempt_head(
-                Some("antigravity"),
-                Some("acct-other"),
-                "generate",
-                "/v1/messages",
-                MiddlewareTransport::HttpSse,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(frame.message, Message::Result { id: 7, .. }));
-    assert_eq!(host.next_calls, 3);
-    assert_eq!(host.auth_calls, 3);
-
-    // 5. Read-only `query` operation -> unconditionally bypassed!
-    let frame = host
-        .call(
-            9,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-oauth"),
-                "query",
-                "/v1/models",
-                MiddlewareTransport::HttpJson,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(frame.message, Message::Result { id: 9, .. }));
-    assert_eq!(host.next_calls, 4);
-
-    host.shutdown(task).await;
-}
-
-#[tokio::test]
-async fn integration_unknown_account_and_missing_context_policies() {
-    let cfg = GuardConfig {
-        missing_context_policy: FallbackPolicy::Block,
-        ..GuardConfig::default()
-    };
-    let (mut host, task) = MockHost::start(cfg).await;
-    host.fail_auth_lookup = true;
-
-    // 1. Auth lookup failure with AllowAndWarn -> allowed + health counter incremented
-    let frame = host
-        .call(
-            1,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-missing"),
-                "generate",
-                "/v1/responses",
-                MiddlewareTransport::HttpJson,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(frame.message, Message::Result { id: 1, .. }));
-    assert_eq!(host.next_calls, 1);
-
-    // 2. Now auth lookup succeeds, but RequestContext is missing on external HTTP -> Block
-    host.fail_auth_lookup = false;
-    host.accounts.insert(
-        "acct-oauth".to_owned(),
-        sample_runtime_account("acct-oauth", "openai", "oauth"),
-    );
-    let frame = host
-        .call(
-            3,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            None,
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-oauth"),
-                "generate",
-                "/v1/responses",
-                MiddlewareTransport::HttpJson,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(
-        frame.message,
-        Message::Error { id: 3, ref error } if error.code == ErrorCode::Rejected
-    ));
-    assert_eq!(host.next_calls, 1);
-
-    // 3. Internal transport with no RequestContext -> always allowed
-    let frame = host
-        .call(
-            5,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            None,
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct-oauth"),
-                "generate",
-                "/v1/responses",
-                MiddlewareTransport::Internal,
-            ))
-            .unwrap(),
-            Vec::new(),
-        )
-        .await;
-    assert!(matches!(frame.message, Message::Result { id: 5, .. }));
-    assert_eq!(host.next_calls, 2);
-
-    host.shutdown(task).await;
 }
 
 #[tokio::test]
@@ -1280,92 +975,166 @@ impl MockHost {
         serde_json::from_slice(&frame.payload).unwrap()
     }
 
-    async fn attempt(&mut self, id: u64, ua: &str, transport: MiddlewareTransport) -> Message {
-        self.call(
-            id,
-            HANDLE_METHOD,
-            Stage::Attempt,
-            Some(request_context(vec![hdr("user-agent", ua)])),
-            serde_json::to_value(attempt_head(
-                Some("openai"),
-                Some("acct"),
-                "generate",
-                "/v1/responses",
-                transport,
-            ))
-            .unwrap(),
-            vec![],
-        )
-        .await
-        .message
+    async fn schedule(&mut self, id: u64, ctx: Option<RequestContext>, ids: &[&str]) -> Value {
+        let candidates:Vec<_>=ids.iter().map(|a|json!({"account_id":a,"session_bound":false,"role":"ordinary","available":true,"weight":1,"in_flight":0,"maximum_concurrency":1})).collect();
+        let frame=self.call(id,"policy.schedule_account",Stage::Scheduling,ctx,json!({"request_id":format!("r{id}"),"attempt_index":1,"model":"gpt-test","provider":"openai","candidates":candidates}),vec![]).await;
+        assert!(frame.payload.is_empty());
+        match frame.message {
+            Message::Result { result, .. } => result,
+            other => panic!("{other:?}"),
+        }
     }
+    async fn observe(&mut self, id: u64, ua: &str, account: &str, operation: &str) {
+        let frame=self.call(id,"observer.observe",Stage::Observation,Some(context(ua)),json!({"event":"request_completed","data":{
+            "event_id":format!("e{id}"),"request_id":format!("r{id}"),"config_revision":4,"operation":operation,
+            "account_id":account,"provider":"openai","completed_at_ms":125,"usage":{},
+            "terminal":{"outcome":"succeeded","send_state":"sent","attempt_count":2}
+        }}),vec![]).await;
+        assert!(matches!(frame.message, Message::Result { .. }), "{frame:?}");
+    }
+    async fn save(&mut self, id: u64, data: Value) -> u16 {
+        let frame=self.call(id,"management.handle",Stage::Management,None,json!({"method":"POST","path":"api/policy","headers":[],"query":"","content_type":"application/json"}),serde_json::to_vec(&data).unwrap()).await;
+        match frame.message {
+            Message::Result { result, .. } => {
+                serde_json::from_value::<ManagementResponse>(result)
+                    .unwrap()
+                    .status
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    fn seed(&mut self) {
+        for (id, kind) in [("acct", "oauth"), ("key", "api_key")] {
+            self.accounts
+                .insert(id.into(), sample_runtime_account(id, "openai", kind));
+        }
+    }
+}
+fn context(ua: &str) -> RequestContext {
+    request_context(vec![hdr("user-agent", ua)])
 }
 
 #[tokio::test]
-async fn upgrade_recovers_legacy_rules_and_adds_only_unpersisted_counts() {
-    let cfg = GuardConfig::from_value(&json!({"targetProviders":[],"rejectStatus":400,"rejectMessage":"old","allowCatalogQueries":false,"oauthOnly":false})).unwrap();
-    let (mut host, task) = MockHost::start(cfg).await;
-    host.accounts.insert(
-        "acct".into(),
-        sample_runtime_account("acct", "openai", "oauth"),
-    );
-    host.state.insert(("guard".into(),"rules".into()),(json!({"kind":"rules","extraAllowedUaPrefixes":["Custom/"],"extraBlockedUaPrefixes":[]}),7));
-    host.state.insert(("guard".into(),"audit".into()),(json!({"kind":"audit","totalChecked":100,"totalAllowed":90,"totalBlocked":8,"totalDryRun":2,"recent":[]}),12));
-    assert!(matches!(
-        host.attempt(1, "Custom/1.2", MiddlewareTransport::HttpSse)
-            .await,
-        Message::Result { .. }
-    ));
+async fn shadow_delegates_without_lookup_and_observes_final_oauth_once() {
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    h.seed();
     assert_eq!(
-        host.state[&("audit".into(), "current".into())].0["totalChecked"],
-        101
+        h.schedule(1, Some(context("curl/8")), &["acct"]).await["decision"],
+        "delegate"
     );
-    assert!(
-        matches!(host.attempt(3,"curl/8",MiddlewareTransport::WebSocket).await,Message::Error{error,..} if error.code==ErrorCode::Rejected)
+    assert_eq!(h.auth_calls, 0);
+    h.observe(3, "curl/8", "acct", "query").await;
+    assert_eq!(h.auth_calls, 0);
+    h.observe(5, "curl/8", "key", "generate").await;
+    h.observe(7, REAL_WINDOWS_DESKTOP_UA, "acct", "generate")
+        .await;
+    h.observe(9, "curl/8", "acct", "generate").await;
+    let o = h.overview(11).await;
+    assert_eq!(o["audit"]["totalChecked"], 2);
+    assert_eq!(o["audit"]["totalAllowed"], 1);
+    assert_eq!(o["audit"]["totalDryRun"], 1);
+    assert_eq!(o["audit"]["totalBlocked"], 0);
+    assert_eq!(h.log_calls, 1);
+    h.shutdown(task).await;
+}
+#[tokio::test]
+async fn scheduler_filters_only_confirmed_oauth_and_skips_catalog_and_internal() {
+    let (mut h, task) = MockHost::start(GuardConfig {
+        dry_run: false,
+        missing_context_policy: FallbackPolicy::Block,
+        ..Default::default()
+    })
+    .await;
+    h.seed();
+    let bad = || Some(context("curl/8"));
+    assert_eq!(
+        h.schedule(1, bad(), &["acct", "key"]).await,
+        json!({"decision":"delegate_filtered","exclude_account_ids":["acct"]})
     );
-    let state = host.overview(5).await;
+    assert_eq!(h.schedule(3, bad(), &["acct"]).await["decision"], "reject");
+    assert_eq!(h.schedule(5, bad(), &["key"]).await["decision"], "delegate");
+    assert_eq!(
+        h.schedule(7, Some(context(REAL_WINDOWS_DESKTOP_UA)), &["acct"])
+            .await["decision"],
+        "delegate"
+    );
+    assert_eq!(h.schedule(9, None, &["acct"]).await["decision"], "delegate");
+    let mut ctx = context("curl/8");
+    ctx.uri = "/v1/models?client_version=0.179.0".into();
+    assert_eq!(
+        h.schedule(11, Some(ctx), &["acct"]).await["decision"],
+        "delegate"
+    );
+    assert_eq!(
+        h.schedule(13, Some(request_context(vec![])), &["acct"])
+            .await["decision"],
+        "reject"
+    );
+    h.fail_auth_lookup = true;
+    assert_eq!(
+        h.schedule(15, bad(), &["acct"]).await["decision"],
+        "delegate"
+    );
+    let o = h.overview(17).await;
+    assert_eq!(o["audit"]["totalBlocked"], 2);
+    assert_eq!(o["health"]["unknownAccountCount"], 1);
+    assert_eq!(o["health"]["filteredSchedules"], 1);
+    h.shutdown(task).await;
+}
+#[tokio::test]
+async fn policy_is_atomic_validated_and_survives_restart() {
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    h.seed();
+    h.state.insert(
+        ("rules".into(), "current".into()),
+        (
+            json!({"extraAllowedUaPrefixes":["Legacy/"],"extraBlockedUaPrefixes":[]}),
+            17,
+        ),
+    );
+    let o = h.overview(1).await;
+    assert_eq!(o["rules"]["extraAllowedUaPrefixes"][0], "Legacy/");
+    let mut data = json!({"config":o["config"],"rules":o["rules"],"expectedVersion":null});
+    data["config"]["dryRun"] = json!(false);
+    data["config"]["allowDesktop"] = json!(false);
+    data["config"]["blockedUaPrefixes"] = json!(["x"]);
+    assert_eq!(h.save(3, data.clone()).await, 400);
+    data["config"]["blockedUaPrefixes"] = json!([]);
+    assert_eq!(h.save(5, data.clone()).await, 200);
+    assert_eq!(h.save(7, data).await, 409);
+    assert_eq!(
+        h.schedule(9, Some(context(REAL_WINDOWS_DESKTOP_UA)), &["acct"])
+            .await["decision"],
+        "reject"
+    );
+    let saved = h.state.clone();
+    h.shutdown(task).await;
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    h.state = saved;
+    h.seed();
+    assert_eq!(
+        h.schedule(1, Some(context("Legacy/1")), &["acct"]).await["decision"],
+        "delegate"
+    );
+    assert_eq!(
+        h.schedule(3, Some(context(REAL_WINDOWS_DESKTOP_UA)), &["acct"])
+            .await["decision"],
+        "reject"
+    );
+    h.shutdown(task).await;
+}
+#[tokio::test]
+async fn old_audit_counts_are_preserved_once() {
+    let (mut h, task) = MockHost::start(GuardConfig::default()).await;
+    h.seed();
+    h.state.insert(("guard".into(),"rules".into()),(json!({"kind":"rules","extraAllowedUaPrefixes":["Custom/"],"extraBlockedUaPrefixes":[]}),7));
+    h.state.insert(("guard".into(),"audit".into()),(json!({"kind":"audit","totalChecked":100,"totalAllowed":90,"totalBlocked":8,"totalDryRun":2,"recent":[]}),12));
+    h.observe(1, "Custom/1.2", "acct", "generate").await;
+    h.observe(3, "curl/8", "acct", "generate").await;
+    let state = h.overview(5).await;
     assert_eq!(state["audit"]["totalChecked"], 102);
     assert_eq!(state["audit"]["totalAllowed"], 91);
-    assert_eq!(state["audit"]["totalBlocked"], 9);
-    assert!(state["rulesVersion"].is_null());
-    assert_eq!(host.overview(7).await["audit"], state["audit"]);
-    host.accounts.insert(
-        "acct".into(),
-        sample_runtime_account("acct", "openai", "api_key"),
-    );
-    assert!(matches!(
-        host.attempt(9, "curl/8", MiddlewareTransport::HttpJson)
-            .await,
-        Message::Result { .. }
-    ));
-    assert_eq!(host.auth_calls, 3);
-    host.shutdown(task).await;
-}
-
-#[tokio::test]
-async fn disabled_and_shadow_mode_pass_through_once() {
-    for enabled in [false, true] {
-        let (mut host, task) = MockHost::start(GuardConfig {
-            enabled,
-            dry_run: true,
-            ..Default::default()
-        })
-        .await;
-        host.accounts.insert(
-            "acct".into(),
-            sample_runtime_account("acct", "openai", "oauth"),
-        );
-        assert!(matches!(
-            host.attempt(1, "curl/8", MiddlewareTransport::WebSocket)
-                .await,
-            Message::Result { .. }
-        ));
-        assert_eq!(host.next_calls, 1);
-        assert_eq!(host.auth_calls, usize::from(enabled));
-        assert_eq!(
-            host.overview(3).await["audit"]["totalDryRun"],
-            u64::from(enabled)
-        );
-        host.shutdown(task).await;
-    }
+    assert_eq!(state["audit"]["totalDryRun"], 3);
+    assert_eq!(h.overview(7).await["audit"], state["audit"]);
+    h.shutdown(task).await;
 }

@@ -1,0 +1,229 @@
+//! 调度前只排除确认受保护的候选，完成后按最终账号观察
+use crate::{
+    account_cache::{AccountClassification, AccountClassifier},
+    config::{FallbackPolicy, GuardConfig, TARGET_PROVIDER_OPENAI, truncate_utf8},
+    detector::{HeaderSignals, InspectionResult, evaluate},
+    state_store::{AuditAction, AuditEvent, GuardStore, RulesLoadState, RulesSnapshot, now_ms},
+};
+use gateway_plugin_sdk::{
+    PluginFault, RequestContext,
+    call::{
+        host::{LOG, LogLevel, LogRequest, LogResult},
+        observation::Event,
+        policy::{AccountScheduleDecision as Decision, AccountScheduleRequest},
+    },
+    client::{Empty, HostClient, TypedCall, TypedReply},
+};
+use serde_json::json;
+
+pub struct Guard {
+    pub initial: GuardConfig,
+    pub store: GuardStore,
+}
+
+fn endpoint(ctx: &RequestContext) -> &str {
+    ctx.uri.split('?').next().unwrap_or_default()
+}
+pub(crate) fn catalog(path: &str) -> bool {
+    matches!(path, "/v1/models" | "/v1/usage") || path.starts_with("/v1/models/")
+}
+impl Guard {
+    async fn protected(&self, host: &HostClient, id: &str) -> bool {
+        let kind = AccountClassifier
+            .classify(host, TARGET_PROVIDER_OPENAI, Some(id))
+            .await;
+        if kind == AccountClassification::Unknown {
+            self.store.record_account_lookup_fail();
+            self.store.record_unknown_account();
+        } else {
+            self.store.record_account_lookup_ok();
+        }
+        kind == AccountClassification::OpenAiOAuth
+    }
+
+    fn inspect(&self, ctx: &RequestContext, policy: &RulesSnapshot) -> Option<InspectionResult> {
+        let cfg = policy.config.as_ref().unwrap_or(&self.initial);
+        if !cfg.enabled || policy.load_state != RulesLoadState::Ready || catalog(endpoint(ctx)) {
+            return None;
+        }
+        if ctx.headers.is_empty() {
+            self.store.record_missing_context();
+            if cfg.missing_context_policy == FallbackPolicy::AllowAndWarn {
+                return None;
+            }
+        }
+        let mut result = evaluate(
+            HeaderSignals::from_middleware_headers(&ctx.headers),
+            endpoint(ctx),
+            cfg,
+            &policy.rules,
+        );
+        if ctx.headers.is_empty() {
+            result.reason = "missing_request_context";
+            result.allowed = false;
+        }
+        Some(result)
+    }
+
+    pub async fn schedule(
+        &self,
+        call: TypedCall<AccountScheduleRequest>,
+    ) -> Result<TypedReply<Decision>, PluginFault> {
+        let req = &call.request;
+        let delegate = || Ok(TypedReply::new(Decision::Delegate));
+        if !GuardConfig::is_protected_provider(Some(&req.provider)) || req.candidates.is_empty() {
+            return delegate();
+        }
+        // 无入口的宿主内部任务没有可验证的客户端
+        let Some(ctx) = call.context.request.as_deref() else {
+            return delegate();
+        };
+        let policy = self.store.get_rules(&call.host).await;
+        let cfg = policy.config.as_ref().unwrap_or(&self.initial);
+        // 观察模式不查候选、不选号、不截断宿主的重试或亲和关系
+        if cfg.dry_run {
+            return delegate();
+        }
+        let Some(result) = self.inspect(ctx, &policy) else {
+            return delegate();
+        };
+        if result.allowed {
+            return delegate();
+        }
+        let mut excluded = Vec::new();
+        for candidate in &req.candidates {
+            if self.protected(&call.host, &candidate.account_id).await {
+                excluded.push(candidate.account_id.clone());
+            }
+        }
+        if excluded.is_empty() {
+            return delegate();
+        }
+        if excluded.len() != req.candidates.len() {
+            self.store.record_filtered();
+            return Ok(TypedReply::new(Decision::DelegateFiltered {
+                exclude_account_ids: excluded,
+            }));
+        }
+        self.flag(
+            &call.host,
+            cfg,
+            &result,
+            AuditEvent {
+                timestamp_ms: now_ms(),
+                action: AuditAction::Blocked,
+                category: result.category.as_str().into(),
+                reason: result.reason.into(),
+                client_key_id: String::new(),
+                provider: Some(req.provider.clone()),
+                account_id: None,
+                model: req.model.as_ref().map(|s| truncate_utf8(s, 128)),
+                endpoint: truncate_utf8(endpoint(ctx), 128),
+                transport: "scheduling".into(),
+                user_agent: result.sanitized_user_agent.clone(),
+                originator: result.sanitized_originator.clone(),
+            },
+        )
+        .await;
+        Ok(TypedReply::new(Decision::Reject))
+    }
+
+    pub async fn observe(&self, call: TypedCall<Event>) -> Result<TypedReply<Empty>, PluginFault> {
+        let done = || Ok(TypedReply::new(Empty {}));
+        let Event::RequestCompleted(event) = &call.request else {
+            return done();
+        };
+        if event.operation.eq_ignore_ascii_case("query")
+            || !GuardConfig::is_protected_provider(event.provider.as_deref())
+        {
+            return done();
+        }
+        let (Some(ctx), Some(id)) = (call.context.request.as_deref(), event.account_id.as_deref())
+        else {
+            return done();
+        };
+        let policy = self.store.get_rules(&call.host).await;
+        let cfg = policy.config.as_ref().unwrap_or(&self.initial);
+        let Some(result) = self.inspect(ctx, &policy) else {
+            return done();
+        };
+        if !self.protected(&call.host, id).await {
+            return done();
+        }
+        if result.allowed {
+            self.store.record_allowed(&call.host).await;
+        } else {
+            // 终态观察不能拒绝已完成的请求，跨策略变更的命中也只记为观察
+            self.flag(
+                &call.host,
+                cfg,
+                &result,
+                AuditEvent {
+                    timestamp_ms: event.completed_at_ms,
+                    action: AuditAction::DryRun,
+                    category: result.category.as_str().into(),
+                    reason: result.reason.into(),
+                    client_key_id: truncate_utf8(
+                        event.client_key_id.as_deref().unwrap_or_default(),
+                        128,
+                    ),
+                    provider: event.provider.clone(),
+                    account_id: Some(truncate_utf8(id, 128)),
+                    model: event
+                        .requested_model
+                        .as_ref()
+                        .or(event.upstream_model.as_ref())
+                        .map(|s| truncate_utf8(s, 128)),
+                    endpoint: truncate_utf8(endpoint(ctx), 128),
+                    transport: "observation".into(),
+                    user_agent: result.sanitized_user_agent.clone(),
+                    originator: result.sanitized_originator.clone(),
+                },
+            )
+            .await;
+        }
+        done()
+    }
+
+    async fn flag(
+        &self,
+        host: &HostClient,
+        cfg: &GuardConfig,
+        result: &InspectionResult,
+        event: AuditEvent,
+    ) {
+        let action = event.action;
+        self.store.record_flagged(host, event).await;
+        if !cfg.log_rejections {
+            return;
+        }
+        let msg = LogRequest {
+            event: match action {
+                AuditAction::DryRun => "codex_client_guard.dry_run",
+                AuditAction::Blocked => "codex_client_guard.blocked",
+            }
+            .into(),
+            level: LogLevel::Warn,
+            fields: [
+                ("reason".to_owned(), json!(result.reason)),
+                ("category".to_owned(), json!(result.category)),
+            ]
+            .into(),
+        };
+        if let Ok(params) = serde_json::to_value(msg) {
+            let logged = tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                host.call(LOG, params, Vec::new()),
+            )
+            .await;
+            let recorded = logged
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|reply| serde_json::from_value::<LogResult>(reply.result).ok())
+                .is_some_and(|result| result.recorded);
+            if !recorded {
+                self.store.record_log_dropped();
+            }
+        }
+    }
+}

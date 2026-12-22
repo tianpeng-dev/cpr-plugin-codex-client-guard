@@ -1,44 +1,35 @@
-# Codex Client Guard (`tianpeng.codex-client-guard`)
+# Codex 客户端护盾
 
-[Codex Proxy RS](https://github.com/zyycn/codex-proxy-rs) 独立网关插件：在 `attempt` 阶段以**零正文拷贝**（`omitBodyAt: ["attempt"]`）方式，基于官方 Codex 客户端请求特征限制 OpenAI OAuth（Codex）渠道访问，降低拼车/共享号池被普通第三方客户端、通用 SDK 或简单脚本误用导致的风控风险。
+[Codex Proxy RS](https://github.com/zyycn/codex-proxy-rs) 独立插件，按入口请求头识别 Desktop、CLI / TUI、IDE、Remote 和 SDK / Exec，只保护已确认的 OpenAI OAuth 账号。请求头可以伪造，不能证明客户端身份。请保留 CPR 的密钥、额度、并发与限流控制。
 
-> **安全边界说明**：本插件基于 HTTP / WebSocket 入口原始请求头（`User-Agent`、`originator`、`version`、`x-client-name`）与端点做特征识别，可有效拦截普通第三方客户端和常见脚本，但不具备密码学客户端身份认证能力；共享号池建议同时配合 CPR 原生的 Client Key 额度、并发、RPM 限流与异常监控。
+## 安装与升级
 
-## 核心特性
+预构建包适用于 Linux x86_64 GNU，CI 检查最高 GLIBC 符号版本不超过 2.34。清单要求 CPR `>=3.68.0-rc.4, <4.0.0`，SDK 与联调宿主固定在 [3.68.0-rc.4](https://github.com/zyycn/codex-proxy-rs/tree/bba94881d03dd4c0559a30f7bcbe3b5e1573175e)，使用协议 v7。
 
-- **精准隔离 OpenAI OAuth 渠道**：
-  - 仅挂载 `attempt` 阶段，**完全不触碰** `GET /v1/models`、`GET /v1/models/{id}`、`GET /v1/usage` 等只读查询路径；
-  - 从宿主入口原始快照 `call.context.request.headers` 读取真实客户端请求头（支持 HTTP JSON / SSE 与 WebSocket 握手快照）；
-  - 通过 `host.auth.get_runtime` 核对选中账号的 `provider_id == "openai"` 与 `authentication_kind == "oauth"`，自动放行 Antigravity、xAI 与普通 OpenAI API Key 上游；
-  - 拦截时返回宿主原生 `ErrorCode::Rejected` → `HTTP 403 Forbidden (policy_denied)`（或 WebSocket `status: 403` 错误事件）。
-- **零正文拷贝**：清单声明 `omitBodyAt: ["attempt"]`，插件不接收、不解析、不复制模型请求正文。
-- **对齐 CPR 原生客户端识别**：精确区分 `Codex Desktop` 应用版本（`(Codex Desktop; 26.1215.61830)`）与 Core 版本（`Codex Desktop/0.179.0`）、共享 App Server 的 `codex-tui`、以及 `codex_chatgpt_<platform>_remote` 远程客户端；独立开关 `Desktop` / `CLI` / `IDE` / `SDK` / `Remote`，并检测跨头身份冲突。
-- **严格校验与影子模式**：支持 `strictMode`（使用标准 `semver::Version` 校验版本）、可选禁 `/v1/chat/completions`、以及 `dryRun` 影子审计模式。
-- **内置轻量管理页**：纯原生 HTML/CSS/JS（页面宿主桥 v2，自动跟随明暗主题），展示受检 Attempt 统计、运行健康指标、完整模拟判定器、支持 CAS 乐观锁（409 防覆盖）的动态 UA 白黑名单、以及近期 100 条拦截/影子明细。
+1. 从 [Releases](https://github.com/tianpeng-dev/cpr-plugin-codex-client-guard/releases) 获取平台压缩包和 SHA-256，或在 CPR 中指定仓库 `tianpeng-dev/cpr-plugin-codex-client-guard` 安装。插件以受信任进程运行，请核实来源。
+2. **从 0.1.x 升级先停用原实例，再切换版本**。保留旧版作为回退选项，避免新能力按默认范围立即启用。首次安装需在宿主插件参数中显式填写 `dryRun` 为 `true`。升级也请核对该值。
+3. 在插件高级设置中按下表配置。CPR 会为新增的 Observer 默认勾选两个事件，务必关闭 **WebSocket 响应**，只留 **请求完成**。为两个绑定选择相同的范围，限制到 `openai`。如另有调度器，请先检查范围，CPR 不接受重叠的调度绑定。
+4. 保存后启用，在「Codex 客户端护盾」核实影子观察、账号查询和审计记录。切换正式拦截前先核查真实客户端命中情况。回退时先停用，使用宿主版本回退并核对旧版绑定和策略。
 
-## 兼容范围
+| 能力 | 阶段与事件 | 失败策略 | Provider |
+| --- | --- | --- | --- |
+| Observer v2 | `observation` 的 `request_completed` | `observe` | `openai` |
+| Scheduler v4 | `scheduling` | `delegate` | `openai` |
+| Management v2 | 宿主管理页 | 无需绑定 | — |
 
-- Codex Proxy RS：`>=3.68.0-rc.1, <4.0.0`（Manifest v2 / Protocol v7 / Middleware v6 / Management v2）
-- 预构建平台：`x86_64-unknown-linux-gnu`（`rust:1.99.1-bookworm`，CI 强制断言 `GLIBC <= 2.34`）
+## 调整策略
 
-## 安装与推荐配置
+点击「编辑策略」，选择暂停、影子观察或正式拦截。客户端页可分别允许五类客户端。高级设置提供严格版本校验、Remote 无版本例外、Chat Completions 限制、空请求头处理和宿主摘要日志。模拟器使用已保存策略，不发起模型调用。框架级的启停、调度失败策略和绑定范围由 CPR 管理。
 
-1. 在 CPR 管理端进入 **插件管理 → 安装插件 → GitHub**，仓库填写 `tianpeng-dev/cpr-plugin-codex-client-guard`；
-2. 选择附件 `tianpeng.codex-client-guard-<version>-x86_64-unknown-linux-gnu.tar.gz`（勿选 Source code），核对 SHA-256 后安装；
-3. 推荐在「插件详情 → 高级设置」中将中间件绑定范围的 **Provider** 勾选为 **`openai`**（可按需再限定 Client Key 或账号分组），使其他 Provider 在宿主路由匹配层就直接跳过插件；
-4. 首次启用建议先在「设置」中开启 **`dryRun`（影子模式）**，在「Codex 客户端护盾」管理页核对真实流量后再切换为强制拦截。
+- 影子观察时调度直接委托 CPR，完成后检查最终账号。正式拦截时，允许的客户端仍交给 CPR。违规请求若全部候选都是 OpenAI OAuth 则拒绝，宿主返回 `403 policy_denied`。混合池仅排除已确认的 OAuth 候选，由宿主在剩余范围内按原生绑定、容量及重试规则处理。固定账号不能替换时仍可能被宿主拒绝。
+- 不注册中间件、上游适配器或重试策略。仅使用入口快照、候选和终态元数据，按上表配置不接收模型请求正文和响应帧。保留宿主原生重试判断，其他插件和上游状态仍可能限制重试。模型列表、单模型与用量查询直接放行。
+- 账号通过 `host.auth.get_runtime` 核验。无入口上下文的内部任务、未知账号与策略加载异常均委托宿主。诊断显示账号查询失败、缺少请求头、混合池过滤等计数。影子模式按完成事件统计，过载时宿主可能丢弃观察事件。策略拒绝按调度决定统计，混合池过滤单列。历史累计保留旧版按尝试统计的数据。审计保留最近 100 条命中，后续流量约每 5 秒触发合并写入，查看概览也会刷新，突然退出可能丢失未写入增量。
+- 静态、动态名单同时生效，忽略大小写，每组最多 64 条，每条最多 128 字节。禁止前缀至少 2 字节，放行前缀至少 4 字节。避免宽泛规则。放行前缀仅补充未识别客户端，不覆盖禁止名单、身份冲突或已关闭的类别。
+- 首次从宿主参数和旧版私有状态读取配置。首次保存后，管理页的完整策略优先，使用 `policy/current` 单记录版本校验，冲突时保留草稿并提示重新载入。旧版无法读取新策略。暂停检查可在本页操作，需要完全移除运行绑定时请停用宿主实例。
 
-## 从 v0.1.0 升级
+## 验证与构建
 
-- 升级前先检查静态和动态 UA 前缀。白名单至少 4 字节，黑名单至少 2 字节，每条最多 128 字节。请移除控制字符和过宽的白名单（如 `Codex`、`Mozilla/`）。静态规则不合规时宿主可能拒绝启动，动态规则读取失败时管理页会显示告警。首次加载失败时只会执行静态策略。
-- 保留旧的 `guard/rules` 和 `guard/audit`。新记录不存在时从旧版读取，保存后优先采用新记录。白名单用于补充未识别的客户端，不能覆盖身份冲突、已关闭的类别或黑名单。
-- `oauthOnly`、`targetProviders`、`unknownAccountPolicy`、`allowCatalogQueries`、`rejectStatus` 和 `rejectMessage` 仅兼容读取。每次尝试都重新确认账号类型，无法确认时放行并增加告警计数。拒绝正文由宿主生成。
-- 统计按请求批量写入，首次受检后约每 5 秒由后续流量触发，查看概览也会刷新。突然退出可能丢失尚未写入的增量。日志和统计写入有短超时，失败次数可在管理页查看。
-- 在 CPR 3.68.0-rc.4 上，启用 attempt 中间件会限制宿主在流式响应首段失败时的自动重试。部署前请评估该行为并观察实际流式错误率。
-
-## 开发验证
-
-使用仓库指定的 Rust 1.99.1 和 Node.js 22 或更高版本运行以下检查。
+Rust 1.99.1、Node.js 22+ 和 Google Chrome。页面为随包分发的静态资源，使用宿主桥 v2 与主题变量。浏览器测试使用模拟管理桥。
 
 ```sh
 cargo fmt --all -- --check
@@ -46,7 +37,12 @@ cargo clippy --locked --all-targets
 cargo test --locked
 node --check web/app.js
 node scripts/check-web.mjs
+ui_dir=$(mktemp -d)
+npm install --ignore-scripts --prefix "$ui_dir" playwright-core@1.56.1
+NODE_PATH="$ui_dir/node_modules" node scripts/browser.cjs
 ```
+
+发布前在隔离 CPR 中用相同的本地上游和会话状态对照停用、影子、正式三组。覆盖模型目录、HTTP SSE 开场过载、WebSocket 开场断流、混合池、管理页保存与重启。比较上游请求体时区分宿主逐次生成的 WebSocket 时间戳。构建、打包和发布命令见 [GitHub Actions](.github/workflows/release.yml)。
 
 ## 许可证
 

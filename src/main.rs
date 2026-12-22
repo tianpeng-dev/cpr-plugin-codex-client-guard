@@ -1,3 +1,4 @@
+//! 校验宿主握手并启动插件会话
 use cpr_plugin_codex_client_guard::{PLUGIN_ID, config::GuardConfig, manifest, plugin};
 use gateway_plugin_sdk::client::{PluginSession, SessionConfig, SessionError};
 

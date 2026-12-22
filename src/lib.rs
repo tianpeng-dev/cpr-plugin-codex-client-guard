@@ -1,49 +1,43 @@
+//! 组合账号调度、完成观察和管理页面，不注册中间件
 pub mod account_cache;
 pub mod config;
 pub mod detector;
 pub mod management;
-pub mod middleware;
+pub mod policy;
 pub mod state_store;
 
-use std::sync::Arc;
-
+use crate::{config::GuardConfig, policy::Guard, state_store::GuardStore};
 use gateway_plugin_sdk::{
     Manifest, ManifestError,
-    client::{AuthorError, ComposedPlugin, PluginBuilder, RequestCall},
+    client::{AuthorError, ComposedPlugin, PluginBuilder, methods},
 };
-
-use crate::{account_cache::AccountClassifier, config::GuardConfig, state_store::GuardStore};
+use std::sync::Arc;
 
 pub const PLUGIN_ID: &str = "tianpeng.codex-client-guard";
 pub const AUTHOR_MANIFEST_JSON: &[u8] = include_bytes!("../plugin.json");
-
 pub fn manifest() -> Result<Manifest, ManifestError> {
     Manifest::from_author_slice(AUTHOR_MANIFEST_JSON)
 }
 
 pub fn plugin(config: GuardConfig) -> Result<ComposedPlugin, AuthorError> {
-    let config = Arc::new(config);
-    let store = GuardStore::default();
-    let accounts = Arc::new(AccountClassifier);
-
-    let mw_config = Arc::clone(&config);
-    let mw_store = store.clone();
-    let mw_accounts = Arc::clone(&accounts);
-
-    let mgmt_config = Arc::clone(&config);
-    let mgmt_store = store;
-
+    let guard = Arc::new(Guard {
+        initial: config,
+        store: GuardStore::default(),
+    });
+    let scheduler = guard.clone();
+    let observer = guard.clone();
     PluginBuilder::from_json(AUTHOR_MANIFEST_JSON)?
-        .middleware(move |call: RequestCall| {
-            let config = Arc::clone(&mw_config);
-            let store = mw_store.clone();
-            let accounts = Arc::clone(&mw_accounts);
-            async move { middleware::handle_attempt(&config, &store, &accounts, call).await }
+        .on(methods::SCHEDULE_ACCOUNT, move |call| {
+            let guard = scheduler.clone();
+            async move { guard.schedule(call).await }
+        })?
+        .on(methods::OBSERVE, move |call| {
+            let guard = observer.clone();
+            async move { guard.observe(call).await }
         })?
         .management(management::registration(), move |call| {
-            let config = Arc::clone(&mgmt_config);
-            let store = mgmt_store.clone();
-            async move { management::handle(&config, &store, call).await }
+            let guard = guard.clone();
+            async move { management::handle(&guard.initial, &guard.store, call).await }
         })?
         .build()
 }

@@ -1,3 +1,4 @@
+//! 校验护盾参数和客户端规则
 use serde::{Deserialize, Serialize};
 
 pub const TARGET_PROVIDER_OPENAI: &str = "openai";
@@ -54,7 +55,7 @@ impl Default for GuardConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            dry_run: false,
+            dry_run: true,
             missing_context_policy: FallbackPolicy::AllowAndWarn,
             allow_desktop: true,
             allow_cli: true,
@@ -80,12 +81,16 @@ impl Default for GuardConfig {
 impl GuardConfig {
     /// Parse and validate configuration delivered by the host during handshake.
     pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
-        let mut config: Self = if value.is_null() {
+        let config: Self = if value.is_null() {
             Self::default()
         } else {
             serde_json::from_value(value.clone())
                 .map_err(|err| format!("invalid plugin configuration: {err}"))?
         };
+        config.validated()
+    }
+    pub fn validated(self) -> Result<Self, String> {
+        let mut config = self;
         config.extra_allowed_ua_prefixes =
             validate_allow_prefixes(&config.extra_allowed_ua_prefixes)?;
         config.blocked_ua_prefixes = validate_block_prefixes(&config.blocked_ua_prefixes)?;

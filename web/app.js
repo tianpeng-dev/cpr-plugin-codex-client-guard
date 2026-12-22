@@ -1,8 +1,9 @@
 (() => {
   const REASON_LABELS = {
-    allowed_codex_client: "已识别官方 Codex 客户端",
+    allowed_codex_client: "符合 Codex 客户端特征",
+    missing_request_context: "缺少入口请求头",
     allowed_custom_ua: "命中自定义白名单",
-    unrecognized_client: "未识别为官方 Codex 客户端",
+    unrecognized_client: "未识别的客户端",
     blocked_ua_prefix: "命中黑名单 UA 前缀",
     chat_completions_blocked: "禁止调用 /v1/chat/completions",
     desktop_client_disabled: "已禁用 Codex Desktop",
@@ -99,20 +100,6 @@
       endpoint: "/v1/chat/completions",
     },
   };
-
-  let serverRules = {
-    extraAllowedUaPrefixes: [],
-    extraBlockedUaPrefixes: [],
-  };
-  let rulesVersion = null;
-  let rulesLoadState = "uninitialized";
-  let rulesLoaded = false;
-  let draftBaseVersion = null;
-  let editRevision = 0;
-  let saving = false;
-  let rulesDirty = false;
-  let overviewSeq = 0;
-
   function getHost() {
     const host = window.codexProxyPlugin;
     if (!host || host.version !== 2) {
@@ -126,22 +113,9 @@
       raw && typeof raw === "object" && typeof raw.theme === "string"
         ? raw.theme
         : raw;
-    document.documentElement.dataset.theme = value === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme =
+      value === "dark" ? "dark" : "light";
   }
-
-  function showBanner(type, message) {
-    const el = document.getElementById("banner");
-    if (!message) {
-      el.hidden = true;
-      el.textContent = "";
-      el.className = "banner";
-      return;
-    }
-    el.hidden = false;
-    el.textContent = message;
-    el.className = "banner " + type;
-  }
-
   async function apiRequest(method, path, data) {
     const host = getHost();
     const reply = await host.request({
@@ -170,283 +144,6 @@
     return parsed;
   }
 
-  function formatTime(ts) {
-    if (!ts) return "—";
-    try {
-      return new Date(ts).toLocaleString();
-    } catch {
-      return String(ts);
-    }
-  }
-
-  function makeTag(text, variant) {
-    const span = document.createElement("span");
-    span.className = variant ? "tag tag-" + variant : "tag";
-    span.textContent = text;
-    return span;
-  }
-
-  function updateRulesControls() {
-    const saveBtn = document.getElementById("btn-save-rules");
-    const discardBtn = document.getElementById("btn-discard-rules");
-    const meta = document.getElementById("rules-meta");
-    const hint = document.getElementById("rules-hint");
-
-    const canSave = !saving && rulesLoaded && rulesLoadState === "ready" && rulesDirty;
-    discardBtn.disabled = saving;
-    document.getElementById("btn-reload-rules").disabled = saving;
-    document.getElementById("btn-refresh").disabled = saving;
-    saveBtn.disabled = !canSave;
-    discardBtn.hidden = !rulesDirty;
-
-    const verLabel = rulesVersion === null ? "未创建（首次保存创建）" : "v" + rulesVersion;
-    const stateLabel =
-      rulesLoadState === "ready"
-        ? "正常"
-        : rulesLoadState === "stale"
-          ? "已过期（使用上次缓存）"
-          : rulesLoadState === "failed"
-            ? "加载失败"
-            : "未加载";
-    meta.textContent =
-      "当前规则版本：" +
-      verLabel +
-      " ｜ 状态：" +
-      stateLabel +
-      (rulesDirty ? " ｜ 有未保存草稿" : "") +
-      (rulesDirty && draftBaseVersion !== rulesVersion ? " ｜ 服务端已有更新，请先备份草稿，再恢复最新版本合并" : "");
-    if (!rulesDirty && hint.textContent === "有未保存更改") {
-      hint.textContent = "";
-    }
-  }
-
-  function syncRulesEditorFromServer(force) {
-    if (rulesDirty && !force) {
-      updateRulesControls();
-      return;
-    }
-    document.getElementById("rules-allow").value = (
-      serverRules.extraAllowedUaPrefixes || []
-    ).join("\n");
-    document.getElementById("rules-block").value = (
-      serverRules.extraBlockedUaPrefixes || []
-    ).join("\n");
-    draftBaseVersion = rulesVersion;
-    rulesDirty = false;
-    updateRulesControls();
-  }
-
-  function renderHealth(health) {
-    const h = health || {};
-    const healthBadge = document.getElementById("health-badge");
-    const hasWarn =
-      h.rulesLoadState === "failed" ||
-      h.rulesLoadState === "stale" ||
-      (h.accountLookupFail || 0) > 0 ||
-      (h.missingContextCount || 0) > 0 ||
-      (h.auditWriteFailures || 0) > 0;
-
-    if (h.rulesLoadState === "failed") {
-      healthBadge.className = "badge badge-danger";
-      healthBadge.textContent = "健康告警：动态规则加载失败";
-    } else if (hasWarn) {
-      healthBadge.className = "badge badge-warn";
-      healthBadge.textContent = "健康告警：存在异常计数";
-    } else {
-      healthBadge.className = "badge badge-ok";
-      healthBadge.textContent = "运行健康正常";
-    }
-
-    const tags = document.getElementById("health-tags");
-    tags.replaceChildren();
-    tags.appendChild(
-      makeTag(
-        "动态规则状态: " + (h.rulesLoadState || "unknown"),
-        h.rulesLoadState === "failed"
-          ? "danger"
-          : h.rulesLoadState === "stale"
-            ? "warn"
-            : ""
-      )
-    );
-    tags.appendChild(
-      makeTag(
-        "账号查询成功/失败: " +
-          (h.accountLookupOk || 0) +
-          " / " +
-          (h.accountLookupFail || 0),
-        (h.accountLookupFail || 0) > 0 ? "warn" : ""
-      )
-    );
-    tags.appendChild(
-      makeTag(
-        "未知账号次数: " + (h.unknownAccountCount || 0),
-        (h.unknownAccountCount || 0) > 0 ? "warn" : ""
-      )
-    );
-    tags.appendChild(
-      makeTag(
-        "原始头快照缺失: " + (h.missingContextCount || 0),
-        (h.missingContextCount || 0) > 0 ? "warn" : ""
-      )
-    );
-    tags.appendChild(
-      makeTag(
-        "审计写入失败/合并跳过: " +
-          (h.auditWriteFailures || 0) +
-          " / " +
-          (h.auditDroppedPersists || 0),
-        (h.auditWriteFailures || 0) > 0 ? "warn" : ""
-      )
-    );
-    tags.appendChild(
-      makeTag(
-        "宿主日志丢弃: " + (h.logDroppedCount || 0),
-        (h.logDroppedCount || 0) > 0 ? "warn" : ""
-      )
-    );
-    tags.appendChild(
-      makeTag("最近审计落盘: " + formatTime(h.lastAuditPersistMs), "")
-    );
-  }
-
-  function renderAudit(audit) {
-    const a = audit || {};
-    document.getElementById("stat-checked").textContent = String(a.totalChecked || 0);
-    document.getElementById("stat-allowed").textContent = String(a.totalAllowed || 0);
-    document.getElementById("stat-blocked").textContent = String(a.totalBlocked || 0);
-    document.getElementById("stat-dryrun").textContent = String(a.totalDryRun || 0);
-    renderAuditTable(a.recent || []);
-  }
-
-  function acceptRules(data, force) {
-    serverRules = data.rules || { extraAllowedUaPrefixes: [], extraBlockedUaPrefixes: [] };
-    rulesVersion = data.rulesVersion ?? null;
-    rulesLoadState = data.rulesLoadState || "ready";
-    rulesLoaded = true;
-    syncRulesEditorFromServer(force);
-  }
-
-  function renderOverview(data, options) {
-    const opts = options || {};
-    const cfg = data.config || {};
-
-    const statusBadge = document.getElementById("status-badge");
-    if (!cfg.enabled) {
-      statusBadge.className = "badge badge-neutral";
-      statusBadge.textContent = "已暂停（全部放行）";
-    } else if (cfg.dryRun) {
-      statusBadge.className = "badge badge-warn";
-      statusBadge.textContent = "影子模式（仅记录不拦截）";
-    } else {
-      statusBadge.className = "badge badge-ok";
-      statusBadge.textContent = "强制拦截已启用";
-    }
-
-    const policyTags = document.getElementById("policy-tags");
-    policyTags.replaceChildren();
-    policyTags.appendChild(makeTag("受保护渠道: openai（固定）"));
-    policyTags.appendChild(makeTag("仅限 OpenAI OAuth 账号"));
-    policyTags.appendChild(makeTag("Desktop: " + (cfg.allowDesktop ? "放行" : "禁止")));
-    policyTags.appendChild(makeTag("CLI/TUI: " + (cfg.allowCli ? "放行" : "禁止")));
-    policyTags.appendChild(makeTag("IDE(VSCode): " + (cfg.allowIde ? "放行" : "禁止")));
-    policyTags.appendChild(makeTag("SDK/Exec: " + (cfg.allowSdk ? "放行" : "禁止")));
-    policyTags.appendChild(makeTag("Remote: " + (cfg.allowRemote ? "放行" : "禁止")));
-    policyTags.appendChild(makeTag("严格版本校验: " + (cfg.strictMode ? "开启" : "关闭")));
-    policyTags.appendChild(
-      makeTag("/v1/chat/completions: " + (cfg.blockChatCompletions ? "禁止" : "按客户端判断"))
-    );
-    policyTags.appendChild(makeTag("未知账号：告警并放行"));
-    policyTags.appendChild(makeTag("拒绝动作: 宿主原生 HTTP 403 policy_denied"));
-
-    acceptRules(data, false);
-
-    renderAudit(data.audit);
-    renderHealth(data.health);
-
-    if (data.rulesLastError && !opts.preserveBanner) {
-      showBanner("warn", "动态规则状态异常：" + data.rulesLastError);
-    }
-  }
-
-  function renderAuditTable(items) {
-    const tbody = document.getElementById("audit-tbody");
-    tbody.replaceChildren();
-    if (!items.length) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "empty-cell";
-      td.textContent = "暂无拦截或影子命中记录";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-      return;
-    }
-
-    for (const item of items) {
-      const tr = document.createElement("tr");
-
-      const tdTime = document.createElement("td");
-      tdTime.textContent = formatTime(item.timestampMs);
-      tr.appendChild(tdTime);
-
-      const tdAction = document.createElement("td");
-      const badge = document.createElement("span");
-      badge.className =
-        item.action === "dry_run" ? "badge badge-warn" : "badge badge-danger";
-      badge.textContent = item.action === "dry_run" ? "影子命中" : "已拦截";
-      tdAction.appendChild(badge);
-      tr.appendChild(tdAction);
-
-      const tdReason = document.createElement("td");
-      tdReason.textContent = REASON_LABELS[item.reason] || item.reason || "—";
-      tr.appendChild(tdReason);
-
-      const tdKey = document.createElement("td");
-      tdKey.className = "mono";
-      tdKey.textContent = item.accountId
-        ? (item.clientKeyId || "—") + " / " + item.accountId
-        : item.clientKeyId || "—";
-      tr.appendChild(tdKey);
-
-      const tdTarget = document.createElement("td");
-      tdTarget.className = "mono";
-      const parts = [];
-      if (item.model) parts.push(item.model);
-      if (item.endpoint) parts.push(item.endpoint);
-      if (item.transport) parts.push("[" + item.transport + "]");
-      tdTarget.textContent = parts.join(" · ") || "—";
-      tr.appendChild(tdTarget);
-
-      const tdUa = document.createElement("td");
-      tdUa.className = "mono";
-      tdUa.textContent = item.userAgent || "(空 User-Agent)";
-      tr.appendChild(tdUa);
-
-      const tdOp = document.createElement("td");
-      const suggested = suggestSafePrefix(item.userAgent);
-      if (suggested) {
-        for (const [field, label] of [["rules-allow", "白名单"], ["rules-block", "黑名单"]]) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "btn-inline";
-          btn.textContent = "填入" + label;
-          btn.addEventListener("click", () => stagePrefix(suggested, field, label));
-          tdOp.appendChild(btn);
-        }
-      } else {
-        tdOp.textContent = "—";
-      }
-      tr.appendChild(tdOp);
-
-      tbody.appendChild(tr);
-    }
-  }
-
-  /**
-   * Extract a safe UA prefix (preserving product spaces before '/', e.g. "Codex Desktop/"),
-   * and refusing overly broad tokens such as bare "Codex" or "Mozilla/".
-   */
   function suggestSafePrefix(ua) {
     if (!ua) return "";
     const trimmed = ua.trim();
@@ -467,213 +164,438 @@
     }
     return candidate;
   }
-
-  function parseLines(text) {
-    return text
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0);
+  const $ = (id) => document.getElementById(id);
+  const all = (selector) => [...document.querySelectorAll(selector)];
+  const node = (tag, text, cls) => {
+    const n = document.createElement(tag);
+    if (text != null) n.textContent = text;
+    if (cls) n.className = cls;
+    return n;
+  };
+  const clients = [
+    ["allowDesktop", "Desktop", "Codex 桌面应用"],
+    ["allowCli", "CLI / TUI", "终端、App Server 和 MCP Server"],
+    ["allowIde", "IDE", "VS Code 扩展"],
+    ["allowRemote", "Remote", "ChatGPT 远程控制"],
+    ["allowSdk", "SDK / Exec", "SDK 与非交互式执行"],
+  ];
+  const advanced = [
+    ["strictMode", "严格校验版本", "要求客户端提供有效的语义化版本号"],
+    [
+      "allowRemoteWithoutVersion",
+      "允许远程客户端省略版本",
+      "仅在严格校验且允许 Remote 时生效",
+    ],
+    [
+      "blockChatCompletions",
+      "禁止 Chat Completions",
+      "适用于 /v1/chat/completions",
+    ],
+    ["logRejections", "记录到宿主日志", "仅发送命中原因和客户端类别"],
+  ];
+  const fields = [...clients, ...advanced];
+  const modes = {
+    off: ["已暂停", "暂停检查和记录，由 CPR 正常调度"],
+    shadow: ["影子观察", "记录命中，所有请求照常转发"],
+    enforce: ["正式拦截", "违规请求排除 OAuth 候选，仅剩受保护账号时拒绝请求"],
+  };
+  const mode = (c) => (!c.enabled ? "off" : c.dryRun ? "shadow" : "enforce");
+  const lines = (id) =>
+    $(id)
+      .value.split(/\r?\n/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+  const format = (n) => Number(n).toLocaleString("zh-CN");
+  const stamp = (n) =>
+    n ? new Date(n).toLocaleString("zh-CN", { hour12: false }) : "—";
+  const post = (name, data = {}) => apiRequest("POST", "api/" + name, data);
+  let state,
+    original,
+    busy = false,
+    page = 0;
+  const pageSize = 8;
+  function notify(text, error = false) {
+    $("notice").textContent = text;
+    $("notice").hidden = !text;
+    $("notice").className = error ? "error" : "";
   }
-
-  function stagePrefix(prefix, field, label) {
-    const textarea = document.getElementById(field);
-    const lines = parseLines(textarea.value);
-    if (lines.some((x) => x.toLowerCase() === prefix.toLowerCase())) {
-      showBanner("success", "该前缀已在" + label + "草稿中：" + prefix);
-      return;
+  function lock(value) {
+    busy = value;
+    for (const el of all(
+      "main button, main input, main textarea, main select",
+    )) {
+      if (value) {
+        el.dataset.lock = String(el.disabled);
+        el.disabled = true;
+      } else if (el.dataset.lock != null) {
+        el.disabled = el.dataset.lock === "true";
+        delete el.dataset.lock;
+      }
     }
-    lines.push(prefix);
-    textarea.value = lines.join("\n");
-    editRevision++;
-    rulesDirty = true;
-    updateRulesControls();
-    document.getElementById("rules-hint").textContent = "有未保存更改";
-    showBanner("warn", "已将「" + prefix + "」填入" + label + "草稿，请核对后点击「保存动态规则」生效");
-    textarea.focus();
   }
-
-  async function loadOverview(options) {
-    const opts = options || {};
-    const seq = ++overviewSeq;
-    if (!opts.preserveBanner) {
-      showBanner("", "");
-    }
+  async function action(work) {
+    if (busy) return;
+    notify("");
+    lock(true);
     try {
-      const data = await apiRequest("GET", "api/overview");
-      if (seq !== overviewSeq) return;
-      renderOverview(data, opts);
+      await work();
     } catch (err) {
-      if (seq !== overviewSeq) return;
-      showBanner("error", err.message || String(err));
+      notify(err.message || "操作失败，请重试", true);
+      if (err.status === 409) $("dirty").textContent = "存在新版本，草稿已保留";
+    } finally {
+      lock(false);
+      if (state) {
+        $("edit").disabled = state.rulesLoadState !== "ready";
+        $("clear").disabled = !state.audit.totalChecked;
+        if (!$("editor").hidden) dirty();
+      }
     }
   }
-
-  function renderSimulation(data) {
-    const box = document.getElementById("sim-result");
-    box.hidden = false;
-    box.replaceChildren();
-
-    const action = data.effectiveAction;
-    const r = data.result || {};
-
-    const line1 = document.createElement("div");
-    const badge = document.createElement("span");
-    if (action === "allowed" || action.startsWith("bypassed_")) {
-      badge.className = "badge badge-ok";
-      badge.textContent = "判定：放行（" + (data.scopeReason || action) + "）";
-    } else if (action === "dry_run") {
-      badge.className = "badge badge-warn";
-      badge.textContent = "判定：影子命中（记录但放行）";
-    } else {
-      badge.className = "badge badge-danger";
-      badge.textContent = "判定：拦截（HTTP 403 policy_denied）";
-    }
-    line1.appendChild(badge);
-    box.appendChild(line1);
-
-    const details = document.createElement("div");
-    details.style.marginTop = "8px";
-    const info = [
-      "原因：" + (REASON_LABELS[r.reason] || r.reason || "—"),
-      "识别类别：" + (r.category || "unknown"),
-      "客户端：" + (r.clientName || "未识别"),
-      "版本：" + (r.version || "无"),
-    ];
-    details.textContent = info.join(" ｜ ");
-    box.appendChild(details);
-  }
-
-  function bindEvents() {
-    document.getElementById("btn-refresh").addEventListener("click", () => {
-      loadOverview({ preserveBanner: false });
-    });
-
-    const markDirty = () => {
-      editRevision++;
-      rulesDirty = true;
-      document.getElementById("rules-hint").textContent = "有未保存更改";
-      updateRulesControls();
+  function confirmAction(title, impact, cta, fn) {
+    $("question").textContent = title;
+    $("impact").textContent = impact;
+    $("yes").textContent = cta;
+    $("yes").onclick = () => {
+      $("confirm").close();
+      fn();
     };
-    document.getElementById("rules-allow").addEventListener("input", markDirty);
-    document.getElementById("rules-block").addEventListener("input", markDirty);
-
-    document.getElementById("btn-discard-rules").addEventListener("click", () => {
-      syncRulesEditorFromServer(true);
-      document.getElementById("rules-hint").textContent = "已恢复为服务端版本";
-    });
-
-    document.getElementById("btn-reload-rules").addEventListener("click", async () => {
-      try {
-        const seq = ++overviewSeq;
-        const res = await apiRequest("POST", "api/rules/reload", {});
-        if (seq !== overviewSeq) return;
-        acceptRules(res, false);
-        if (res.rulesLastError) {
-          showBanner("warn", "重载完成但状态异常：" + res.rulesLastError);
-        } else {
-          showBanner("success", "已重新加载最新服务端规则");
-        }
-      } catch (err) {
-        showBanner("error", err.message || String(err));
-      }
-    });
-
-    document.querySelectorAll(".btn-chip").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const preset = PRESETS[btn.dataset.preset];
-        if (!preset) return;
-        document.getElementById("sim-provider").value = preset.provider;
-        document.getElementById("sim-account-kind").value = preset.accountKind;
-        document.getElementById("sim-operation").value = preset.operation;
-        document.getElementById("sim-ua").value = preset.ua;
-        document.getElementById("sim-originator").value = preset.originator;
-        document.getElementById("sim-version").value = preset.version;
-        document.getElementById("sim-xclient").value = preset.xclient;
-        document.getElementById("sim-endpoint").value = preset.endpoint;
-      });
-    });
-
-    document.getElementById("sim-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        const res = await apiRequest("POST", "api/simulate", {
-          provider: document.getElementById("sim-provider").value,
-          accountKind: document.getElementById("sim-account-kind").value,
-          operation: document.getElementById("sim-operation").value,
-          userAgent: document.getElementById("sim-ua").value,
-          originator: document.getElementById("sim-originator").value,
-          version: document.getElementById("sim-version").value,
-          xClientName: document.getElementById("sim-xclient").value,
-          endpoint: document.getElementById("sim-endpoint").value,
-        });
-        renderSimulation(res);
-      } catch (err) {
-        showBanner("error", err.message || String(err));
-      }
-    });
-
-    document.getElementById("rules-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById("btn-save-rules");
-      const hint = document.getElementById("rules-hint");
-      if (saving || btn.disabled) return;
-      saving = true;
-      ++overviewSeq;
-      const submittedRevision = editRevision;
-      updateRulesControls();
-      hint.textContent = "保存中…";
-      try {
-        const res = await apiRequest("POST", "api/rules", {
-          expectedVersion: draftBaseVersion,
-          extraAllowedUaPrefixes: parseLines(document.getElementById("rules-allow").value),
-          extraBlockedUaPrefixes: parseLines(document.getElementById("rules-block").value),
-        });
-        const edited = submittedRevision !== editRevision;
-        acceptRules(res, !edited);
-        draftBaseVersion = rulesVersion;
-        hint.textContent = edited ? "有未保存更改" : "已保存（v" + rulesVersion + "）";
-        showBanner("success", edited ? "提交时的规则已保存，后续编辑仍在草稿中" : "动态白黑名单已保存并实时生效");
-      } catch (err) {
-        hint.textContent = err.status === 409 ? "版本冲突，草稿已保留" : "";
-        showBanner("error", err.message || String(err));
-      } finally {
-        saving = false;
-        updateRulesControls();
-      }
-    });
-
-    document.getElementById("btn-clear-audit").addEventListener("click", async () => {
-      try {
-        const res = await apiRequest("POST", "api/audit/clear", {});
-        renderAudit(res.audit);
-        if (res.health) {
-          renderHealth(res.health);
-        }
-        showBanner("success", "审计记录已清空");
-      } catch (err) {
-        showBanner("error", err.message || String(err));
-      }
-    });
+    $("no").onclick = () => $("confirm").close();
+    $("confirm").showModal();
+    $("no").focus();
   }
-
-  document.addEventListener("DOMContentLoaded", () => {
-    try {
-      const host = getHost();
-      applyTheme(host.theme);
-      window.addEventListener("codex-proxy-themechange", (event) => {
-        const nextTheme =
-          event && event.detail && typeof event.detail === "object"
-            ? event.detail.theme
-            : event && event.detail
-              ? event.detail
-              : host.theme;
-        applyTheme(nextTheme);
-      });
-    } catch (err) {
-      showBanner("error", err.message || String(err));
-      return;
+  function showPanel(id) {
+    for (const b of all("[data-panel]")) {
+      const selected = b.dataset.panel === id;
+      b.setAttribute("aria-pressed", String(selected));
+      $(b.dataset.panel).hidden = !selected;
     }
-    bindEvents();
-    loadOverview();
-  });
+  }
+  function addSwitch(parent, [id, name, hint]) {
+    const row = node("label", null, "setting");
+    const nameEl = node("span", name);
+    nameEl.append(node("small", hint));
+    const input = node("input");
+    input.id = id;
+    input.type = "checkbox";
+    input.setAttribute("role", "switch");
+    input.setAttribute("aria-label", name);
+    row.append(nameEl, input);
+    $(parent).append(row);
+  }
+  function draft() {
+    const value = document.querySelector('input[name="mode"]:checked').value;
+    const config = {
+      enabled: value !== "off",
+      dryRun: value !== "enforce",
+      missingContextPolicy: $("missingContextPolicy").value,
+      extraAllowedUaPrefixes: lines("staticAllow"),
+      blockedUaPrefixes: lines("blockedUaPrefixes"),
+    };
+    for (const [key] of fields) config[key] = $(key).checked;
+    const rules = {
+      extraAllowedUaPrefixes: lines("extraAllowedUaPrefixes"),
+      extraBlockedUaPrefixes: lines("extraBlockedUaPrefixes"),
+    };
+    return { expectedVersion: state.rulesVersion, config, rules };
+  }
+  function dirty() {
+    const data = draft(),
+      changed = JSON.stringify(data) !== original;
+    $("save").disabled = busy || !changed || state.rulesLoadState !== "ready";
+    $("modeHelp").textContent = modes[mode(data.config)][1];
+    $("modeHelp").className = mode(data.config) === "enforce" ? "warn" : "";
+    $("allowRemoteWithoutVersion").disabled =
+      busy || !data.config.allowRemote || !data.config.strictMode;
+    $("dirty").textContent = changed ? "有未保存的更改" : "";
+  }
+  function edit(prefix) {
+    const c = state.config;
+    notify("");
+    $("editor").hidden = false;
+    $("home").hidden = true;
+    $("revision").textContent =
+      state.rulesVersion == null
+        ? "沿用宿主初始配置，保存后以本页为准"
+        : "策略版本 " + state.rulesVersion + " · 本页配置优先";
+    for (const [key] of fields) $(key).checked = c[key];
+    $("missingContextPolicy").value = c.missingContextPolicy;
+    for (const key of ["extraAllowedUaPrefixes", "extraBlockedUaPrefixes"])
+      $(key).value = state.rules[key].join("\n");
+    $("staticAllow").value = c.extraAllowedUaPrefixes.join("\n");
+    $("blockedUaPrefixes").value = c.blockedUaPrefixes.join("\n");
+    $("staticRules").open = !!(
+      c.extraAllowedUaPrefixes.length + c.blockedUaPrefixes.length
+    );
+    document.querySelector('[name="mode"][value="' + mode(c) + '"]').checked =
+      true;
+    original = JSON.stringify(draft());
+    showPanel(prefix ? "lists" : "access");
+    if (prefix) {
+      const values = lines("extraAllowedUaPrefixes");
+      if (!values.includes(prefix)) values.push(prefix);
+      $("extraAllowedUaPrefixes").value = values.join("\n");
+      $("extraAllowedUaPrefixes").focus();
+    } else $("cancel").focus();
+    dirty();
+  }
+  function back() {
+    $("editor").hidden = true;
+    $("home").hidden = false;
+    $("edit").focus();
+  }
+  function save() {
+    const data = draft();
+    const submit = () =>
+      action(async () => {
+        const reply = await post("policy", data);
+        Object.assign(state, reply);
+        render();
+        back();
+        notify("策略已保存并生效");
+      });
+    if (mode(data.config) === "enforce") {
+      confirmAction(
+        "应用正式拦截策略？",
+        "命中规则的请求将无法使用受保护的 OAuth 账号，可能收到 403",
+        "确认拦截",
+        submit,
+      );
+    } else submit();
+  }
+  function renderAudit() {
+    const audit = state.audit,
+      target = $("audit"),
+      filter = $("filter").value;
+    const rows = audit.recent.filter((row) => !filter || row.action === filter);
+    target.replaceChildren();
+    $("auditFoot").hidden = !rows.length;
+    page = Math.max(0, Math.min(page, Math.ceil(rows.length / pageSize) - 1));
+    const foot = $("auditFoot");
+    foot.replaceChildren(
+      node("span", "共 " + rows.length + " 条 · 保留最近 100 条命中"),
+    );
+    if (rows.length > pageSize) {
+      const nav = node("div", null, "actions");
+      for (const [step, label] of [
+        [-1, "上一页"],
+        [1, "下一页"],
+      ]) {
+        const b = node("button", label, "quiet");
+        b.disabled =
+          step < 0 ? page === 0 : (page + 1) * pageSize >= rows.length;
+        b.onclick = () => {
+          page += step;
+          renderAudit();
+        };
+        if (step === 1) nav.append(node("span", String(page + 1)));
+        nav.append(b);
+      }
+      foot.append(nav);
+    }
+    if (!rows.length) {
+      const box = node("div", null, "empty");
+      box.append(
+        node("strong", filter ? "没有符合筛选条件的记录" : "暂无命中记录"),
+        node(
+          "p",
+          filter
+            ? "选择全部记录查看其他结果"
+            : "仅显示影子命中和策略拒绝的请求",
+        ),
+      );
+      target.append(box);
+    }
+    for (const r of rows.slice(page * pageSize, (page + 1) * pageSize)) {
+      const wrap = node("details", null, "event"),
+        head = node("summary");
+      const blocked = r.action === "blocked";
+      head.append(
+        node(
+          "span",
+          blocked ? "策略拒绝" : "影子命中",
+          blocked ? "danger" : "warn",
+        ),
+        node("span", REASON_LABELS[r.reason] || r.reason),
+        node("span", r.model || "—", "model"),
+        node("time", stamp(r.timestampMs)),
+      );
+      const more = node("div", null, "details");
+      more.append(
+        node("code", r.userAgent || "未提供 User-Agent"),
+        node(
+          "p",
+          [r.endpoint, r.originator, r.clientKeyId, r.accountId]
+            .filter(Boolean)
+            .join(" · "),
+        ),
+      );
+      const prefix = suggestSafePrefix(r.userAgent);
+      if (
+        prefix &&
+        r.reason === "unrecognized_client" &&
+        state.rulesLoadState === "ready"
+      ) {
+        const add = node("button", "添加到放行草稿", "quiet");
+        add.onclick = () => edit(prefix);
+        more.append(add);
+      }
+      wrap.append(head, more);
+      target.append(wrap);
+    }
+  }
+  function render() {
+    const c = state.config,
+      h = state.health,
+      m = mode(c);
+    $("result").textContent = "";
+    $("mode").textContent = modes[m][0];
+    $("scope").textContent = "OpenAI OAuth · " + modes[m][1];
+    $("summary").replaceChildren(
+      ...clients.map(([key, label]) => {
+        const item = node("span", label, c[key] ? "allowed" : "muted");
+        item.prepend(node("b", c[key] ? "✓" : "–"));
+        item.setAttribute("aria-label", label + (c[key] ? " 允许" : " 禁用"));
+        return item;
+      }),
+    );
+    for (const key of Object.keys(state.audit))
+      if ($(key)) $(key).textContent = format(state.audit[key]);
+    const warning =
+      state.rulesLoadState !== "ready" ||
+      h.accountLookupFail ||
+      h.missingContextCount ||
+      h.auditWriteFailures ||
+      h.logDroppedCount;
+    $("health").textContent = warning ? "需要检查" : "正常";
+    $("health").className = warning ? "warn" : "ok";
+    const stats = [
+      [
+        "策略来源",
+        state.rulesVersion == null
+          ? "宿主初始配置"
+          : "页面策略 v" + state.rulesVersion,
+      ],
+      ["账号查询成功 / 失败", h.accountLookupOk + " / " + h.accountLookupFail],
+      ["未知账号", h.unknownAccountCount],
+      ["缺少请求头", h.missingContextCount],
+      ["混合池过滤次数", h.filteredSchedules],
+      ["审计写入失败", h.auditWriteFailures],
+      ["合并写入跳过", h.auditDroppedPersists],
+      ["宿主日志丢弃", h.logDroppedCount],
+      ["最近写入", stamp(h.lastAuditPersistMs)],
+    ];
+    $("stats").replaceChildren(
+      ...stats.map(([label, value]) => {
+        const d = node("div");
+        d.append(node("dt", label), node("dd", value));
+        return d;
+      }),
+    );
+    $("healthNote").textContent =
+      state.rulesLastError ||
+      "诊断计数从本次启动开始，累计受检包含升级前的历史统计";
+    if (state.rulesLoadState !== "ready") {
+      $("diagnostics").open = true;
+      notify("策略读取异常，当前委托 CPR 调度，请刷新后重试", true);
+    }
+    renderAudit();
+  }
+  async function refresh() {
+    const next = await apiRequest("GET", "api/overview");
+    page = 0;
+    state = next;
+    render();
+  }
+  function maybeDiscard(fn) {
+    if (JSON.stringify(draft()) === original) fn();
+    else
+      confirmAction(
+        "放弃未保存的更改？",
+        "已保存的策略不受影响",
+        "放弃更改",
+        fn,
+      );
+  }
+  function init() {
+    applyTheme(getHost().theme);
+    window.addEventListener("codex-proxy-themechange", (event) =>
+      applyTheme(event.detail?.theme ?? getHost().theme),
+    );
+    clients.forEach((item) => addSwitch("access", item));
+    advanced.forEach((item) => addSwitch("checks", item));
+    for (const b of all("[data-panel]"))
+      b.onclick = () => showPanel(b.dataset.panel);
+    $("edit").onclick = () => edit();
+    $("refresh").onclick = () => action(refresh);
+    $("editor").oninput = dirty;
+    $("save").onclick = save;
+    $("cancel").onclick = () =>
+      maybeDiscard(() => {
+        notify("");
+        back();
+      });
+    $("reload").onclick = () =>
+      maybeDiscard(() =>
+        action(async () => {
+          await post("rules/reload");
+          await refresh();
+          if (state.rulesLoadState === "ready") edit();
+        }),
+      );
+    $("filter").onchange = () => {
+      page = 0;
+      if (state) renderAudit();
+    };
+    $("clear").onclick = () =>
+      confirmAction(
+        "清空审计记录？",
+        "累计统计和最近命中将一并清空，策略不会改变",
+        "清空审计",
+        () =>
+          action(async () => {
+            Object.assign(state, await post("audit/clear"));
+            render();
+            notify("已清空审计");
+          }),
+      );
+    const labels = ["Desktop", "CLI", "TUI", "Remote", "SDK", "裸 UA", "curl"];
+    Object.values(PRESETS).forEach((example, index) => {
+      const item = node("button", labels[index]);
+      item.onclick = () => {
+        for (const [key, value] of Object.entries(example))
+          $(key).value = value;
+        $("result").textContent = "";
+      };
+      $("presets").append(item);
+    });
+    $("toolsSim").oninput = () => {
+      $("result").textContent = "";
+    };
+    $("test").onclick = () =>
+      action(async () => {
+        const body = {};
+        for (const key of Object.keys(PRESETS.cli)) body[key] = $(key).value;
+        body.userAgent = body.ua;
+        body.xClientName = body.xclient;
+        delete body.ua;
+        delete body.xclient;
+        const reply = await post("simulate", body);
+        const r = reply.result;
+        $("result").textContent = [
+          reply.scopeReason,
+          r.clientName,
+          r.version,
+          REASON_LABELS[r.reason],
+        ]
+          .filter(Boolean)
+          .join(" · ");
+      });
+    $("presets").firstChild.click();
+    action(refresh);
+  }
+  try {
+    init();
+  } catch (err) {
+    notify(err.message, true);
+  }
 })();

@@ -1,201 +1,237 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Codex 客户端护盾</title>
     <link rel="stylesheet" href="./app.css" />
     <script defer src="./app.js"></script>
   </head>
   <body>
-    <main class="page">
-      <div id="banner" class="banner" hidden></div>
-
-      <section class="toolbar">
-        <div class="mode-badges">
-          <span id="status-badge" class="badge badge-neutral">加载中…</span>
-          <span id="health-badge" class="badge badge-muted">运行检查中…</span>
-          <span class="badge badge-muted">attempt · 零正文拷贝 · 原生 403</span>
+    <main>
+      <div id="notice" role="status" hidden></div>
+      <section id="home">
+        <div class="panel overview">
+          <header class="bar">
+            <div class="identity">
+              <svg class="mark" viewBox="0 0 40 44" aria-hidden="true">
+                <path
+                  d="M20 2 36 8v12q0 14-16 22Q4 34 4 20V8Z"
+                  fill="currentColor"
+                  opacity=".12"
+                />
+                <path
+                  d="M20 2 36 8v12q0 14-16 22Q4 34 4 20V8Z"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2.3"
+                />
+                <path
+                  d="M10 20q10-14 20 0-10 14-20 0Z"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                />
+                <circle cx="20" cy="20" r="3.5" fill="currentColor" />
+              </svg>
+              <div>
+                <h2 id="mode">正在读取策略…</h2>
+                <p id="scope">OpenAI OAuth</p>
+              </div>
+            </div>
+            <div class="actions">
+              <button id="refresh" aria-label="刷新统计" class="icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7" />
+                </svg>
+              </button>
+              <button class="primary" id="edit" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M4 7h7m4 0h5M4 17h3m4 0h9" />
+                  <circle cx="13" cy="7" r="2.5" />
+                  <circle cx="9" cy="17" r="2.5" /></svg
+                >编辑策略
+              </button>
+            </div>
+          </header>
+          <dl class="metrics">
+            <div>
+              <dt>累计受检</dt>
+              <dd id="totalChecked">—</dd>
+            </div>
+            <div>
+              <dt>规则放行</dt>
+              <dd id="totalAllowed">—</dd>
+            </div>
+            <div>
+              <dt>影子命中</dt>
+              <dd id="totalDryRun">—</dd>
+            </div>
+            <div>
+              <dt>策略拒绝</dt>
+              <dd id="totalBlocked">—</dd>
+            </div>
+          </dl>
+          <div class="clients" id="summary" aria-label="当前客户端策略"></div>
         </div>
-        <div class="toolbar-actions">
-          <button type="button" id="btn-refresh" class="btn btn-secondary">刷新统计与日志</button>
-        </div>
+        <section class="panel">
+          <header class="bar">
+            <h2>命中记录</h2>
+            <div class="actions">
+              <select id="filter" aria-label="筛选命中记录">
+                <option value="">全部记录</option>
+                <option value="dry_run">影子命中</option>
+                <option value="blocked">策略拒绝</option>
+              </select>
+              <button id="clear" class="quiet" disabled>清空审计</button>
+            </div>
+          </header>
+          <div id="audit"></div>
+          <footer id="auditFoot" class="bar" hidden></footer>
+        </section>
+        <section class="panel tools">
+          <details id="diagnostics">
+            <summary>运行诊断 <span id="health"></span></summary>
+            <dl id="stats" class="stats"></dl>
+            <p id="healthNote"></p>
+          </details>
+          <details id="toolsSim">
+            <summary>规则模拟器</summary>
+            <p>使用已保存的策略，不发送推理请求</p>
+            <div class="presets" id="presets"></div>
+            <div class="grid">
+              <label
+                >渠道<select id="provider">
+                  <option>openai</option>
+                  <option>antigravity</option>
+                  <option>xai</option>
+                </select></label
+              >
+              <label
+                >账号<select id="accountKind">
+                  <option value="oauth">OAuth</option>
+                  <option value="api_key">API Key</option>
+                  <option value="unknown">未知类型</option>
+                </select></label
+              >
+              <label
+                >操作<select id="operation">
+                  <option value="generate">模型推理</option>
+                  <option value="query">目录查询</option>
+                </select></label
+              >
+              <label
+                >端点<select id="endpoint">
+                  <option>/v1/responses</option>
+                  <option>/v1/chat/completions</option>
+                  <option>/v1/messages</option>
+                </select></label
+              >
+              <label class="full"
+                >User-Agent<input id="ua" autocomplete="off"
+              /></label>
+              <label>originator<input id="originator" /></label
+              ><label>version<input id="version" /></label>
+              <label>x-client-name<input id="xclient" /></label>
+            </div>
+            <div class="result">
+              <button id="test">测试判定</button><output id="result"></output>
+            </div>
+          </details>
+        </section>
       </section>
 
-      <section class="stats-grid" aria-label="统计概览">
-        <article class="card stat-card">
-          <div class="stat-label">受检 Attempt 次数</div>
-          <div id="stat-checked" class="stat-value">0</div>
-        </article>
-        <article class="card stat-card">
-          <div class="stat-label">已放行</div>
-          <div id="stat-allowed" class="stat-value stat-ok">0</div>
-        </article>
-        <article class="card stat-card">
-          <div class="stat-label">已拦截（HTTP 403）</div>
-          <div id="stat-blocked" class="stat-value stat-danger">0</div>
-        </article>
-        <article class="card stat-card">
-          <div class="stat-label">影子命中（仅记录）</div>
-          <div id="stat-dryrun" class="stat-value stat-warn">0</div>
-        </article>
-      </section>
-
-      <section class="two-col">
-        <article class="card">
-          <div class="card-header">
-            <div>
-              <h2>当前生效策略</h2>
-              <p class="muted">核心开关与 Client Key / 分组 / OpenAI 绑定请在宿主「插件详情 → 设置 / 高级设置」中调整。</p>
-            </div>
-          </div>
-          <div id="policy-tags" class="tag-list"></div>
-        </article>
-
-        <article class="card">
-          <div class="card-header">
-            <div>
-              <h2>运行健康指标</h2>
-              <p class="muted">反映入口原始头快照、账号运行投影 RPC 与状态持久化真实状态。</p>
-            </div>
-          </div>
-          <div id="health-tags" class="tag-list"></div>
-        </article>
-      </section>
-
-      <section class="two-col">
-        <article class="card">
-          <div class="card-header">
-            <div>
-              <h2>在线规则模拟器</h2>
-              <p class="muted">完整模拟 Provider、账号类型、操作类型、请求头与动态规则的真实判定结果。</p>
-            </div>
-          </div>
-          <div class="preset-row">
-            <button type="button" class="btn-chip" data-preset="desktop_win">Windows Desktop</button>
-            <button type="button" class="btn-chip" data-preset="cli">Codex CLI</button>
-            <button type="button" class="btn-chip" data-preset="tui_desktop">TUI 共享 Desktop</button>
-            <button type="button" class="btn-chip" data-preset="remote">Remote 客户端</button>
-            <button type="button" class="btn-chip" data-preset="sdk">Codex SDK</button>
-            <button type="button" class="btn-chip" data-preset="spoof">裸 UA 伪造</button>
-            <button type="button" class="btn-chip" data-preset="curl">普通 curl</button>
-          </div>
-          <form id="sim-form" class="form-stack">
-            <div class="field-row-3">
-              <label class="field">
-                <span>Provider</span>
-                <select id="sim-provider">
-                  <option value="openai">openai</option>
-                  <option value="antigravity">antigravity</option>
-                  <option value="xai">xai</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>账号认证类型</span>
-                <select id="sim-account-kind">
-                  <option value="oauth">oauth (Codex 订阅号)</option>
-                  <option value="api_key">api_key (普通上游)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>操作类型</span>
-                <select id="sim-operation">
-                  <option value="generate">generate (模型推理)</option>
-                  <option value="query">query (目录/只读)</option>
-                </select>
-              </label>
-            </div>
-            <label class="field">
-              <span>User-Agent</span>
-              <input id="sim-ua" type="text" placeholder="例如：Codex Desktop/0.179.0 (Windows 10.0.26300; x86_64) unknown (Codex Desktop; 26.1215.61830)" />
-            </label>
-            <div class="field-row">
-              <label class="field">
-                <span>originator（可选）</span>
-                <input id="sim-originator" type="text" placeholder="例如：Codex Desktop" />
-              </label>
-              <label class="field">
-                <span>version（可选）</span>
-                <input id="sim-version" type="text" placeholder="例如：26.1215.61830" />
-              </label>
-            </div>
-            <div class="field-row">
-              <label class="field">
-                <span>x-client-name（可选）</span>
-                <input id="sim-xclient" type="text" placeholder="例如：codex_chatgpt_ios_remote" />
-              </label>
-              <label class="field">
-                <span>端点</span>
-                <select id="sim-endpoint">
-                  <option value="/v1/responses">/v1/responses</option>
-                  <option value="/v1/chat/completions">/v1/chat/completions</option>
-                  <option value="/v1/messages">/v1/messages</option>
-                </select>
-              </label>
-            </div>
-            <div class="form-actions">
-              <button type="submit" id="btn-simulate" class="btn btn-primary">测试判定</button>
-            </div>
-          </form>
-          <div id="sim-result" class="sim-result" hidden></div>
-        </article>
-
-        <article class="card">
-          <div class="card-header">
-            <div>
-              <h2>动态 UA 白 / 黑名单</h2>
-              <p class="muted">每行一个前缀（大小写不敏感）。支持乐观锁版本校验（409 防并发覆盖），刷新日志不会清空未保存草稿。</p>
-            </div>
-            <button type="button" id="btn-reload-rules" class="btn btn-secondary btn-sm">重载规则</button>
-          </div>
-          <div id="rules-meta" class="muted meta-line">版本：未加载</div>
-          <form id="rules-form" class="form-stack">
-            <label class="field">
-              <span>动态放行前缀（白名单，至少 4 字节，不可填泛化词 codex）</span>
-              <textarea id="rules-allow" rows="5" placeholder="每行一个 UA 前缀，例如：&#10;MyTrustedClient/"></textarea>
-            </label>
-            <label class="field">
-              <span>动态禁止前缀（黑名单，优先级最高，至少 2 字节）</span>
-              <textarea id="rules-block" rows="5" placeholder="每行一个 UA 前缀，例如：&#10;python-requests/"></textarea>
-            </label>
-            <div class="form-actions">
-              <button type="submit" id="btn-save-rules" class="btn btn-primary" disabled>保存动态规则</button>
-              <button type="button" id="btn-discard-rules" class="btn btn-secondary" hidden>放弃未保存草稿</button>
-              <span id="rules-hint" class="muted"></span>
-            </div>
-          </form>
-        </article>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
+      <section id="editor" hidden>
+        <header class="bar panel">
           <div>
-            <h2>近期拦截 / 影子审计明细</h2>
-            <p class="muted">最多保留最近 100 条非放行记录（不含密钥与请求正文）。点击「填入白名单」仅追加到右侧草稿，需人工核对后保存。</p>
+            <h2>编辑策略</h2>
+            <p id="revision"></p>
           </div>
-          <button type="button" id="btn-clear-audit" class="btn btn-danger-outline">清空记录</button>
+          <div class="actions">
+            <button id="cancel">取消</button
+            ><button id="save" class="primary" disabled>保存策略</button>
+          </div>
+        </header>
+        <div class="panel">
+          <h3>运行模式</h3>
+          <div class="segments" role="group" aria-label="运行模式">
+            <label><input type="radio" name="mode" value="off" />暂停</label>
+            <label
+              ><input type="radio" name="mode" value="shadow" />影子观察</label
+            >
+            <label
+              ><input type="radio" name="mode" value="enforce" />正式拦截</label
+            >
+          </div>
+          <p id="modeHelp"></p>
         </div>
-        <div class="table-wrap">
-          <table class="audit-table">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>动作</th>
-                <th>原因</th>
-                <th>Client Key / 账号</th>
-                <th>模型 / 端点</th>
-                <th>User-Agent</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="audit-tbody">
-              <tr>
-                <td colspan="7" class="empty-cell">暂无记录</td>
-              </tr>
-            </tbody>
-          </table>
+        <div class="panel">
+          <nav aria-label="策略分区">
+            <button data-panel="access">客户端</button
+            ><button data-panel="lists">UA 前缀</button
+            ><button data-panel="advanced">高级设置</button>
+          </nav>
+          <div id="access"></div>
+          <div id="lists" hidden>
+            <p>
+              每行一个前缀，忽略大小写，每组最多 64
+              条。禁止优先，放行仅补充未识别的客户端
+            </p>
+            <div class="grid">
+              <label
+                >放行前缀<textarea
+                  id="extraAllowedUaPrefixes"
+                  rows="5"
+                  placeholder="至少 4 字节"
+                ></textarea>
+              </label>
+              <label
+                >禁止前缀<textarea
+                  id="extraBlockedUaPrefixes"
+                  rows="5"
+                  placeholder="至少 2 字节"
+                ></textarea>
+              </label>
+            </div>
+            <details id="staticRules">
+              <summary>静态前缀</summary>
+              <p>从原有插件配置继承，与上方名单一起生效</p>
+              <div class="grid">
+                <label
+                  >静态放行<textarea id="staticAllow" rows="4"></textarea>
+                </label>
+                <label
+                  >静态禁止<textarea id="blockedUaPrefixes" rows="4"></textarea>
+                </label>
+              </div>
+            </details>
+          </div>
+          <div id="advanced" hidden>
+            <div id="checks"></div>
+            <label class="setting"
+              ><span
+                >入口请求头为空<small>内部任务和未知账号始终放行</small></span
+              >
+              <select id="missingContextPolicy">
+                <option value="allow_and_warn">放行并告警</option>
+                <option value="block">按违规处理</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="bar meta">
+          <span id="dirty" role="status"></span
+          ><button id="reload" class="quiet">重新载入策略</button>
         </div>
       </section>
+      <dialog id="confirm" aria-labelledby="question">
+        <h2 id="question"></h2>
+        <p id="impact"></p>
+        <div class="actions">
+          <button id="no">返回</button
+          ><button class="primary" id="yes">确认</button>
+        </div>
+      </dialog>
     </main>
   </body>
 </html>

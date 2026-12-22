@@ -1,3 +1,4 @@
+//! 通过宿主无凭据投影识别候选与最终账号
 use gateway_plugin_sdk::{
     call::host::{AUTH_GET_RUNTIME, AuthGetRequest, AuthRuntimeAccount},
     client::HostClient,

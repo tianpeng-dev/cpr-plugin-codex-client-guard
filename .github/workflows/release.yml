@@ -45,6 +45,8 @@ jobs:
           grep -q "rev = \"${CPR_SHA}\"" Cargo.toml
           node --check web/app.js
           node scripts/check-web.mjs
+          npm install --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/ui" playwright-core@1.56.1
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node scripts/browser.cjs
 
       - name: Cache Cargo registry and target
         uses: actions/cache@v4

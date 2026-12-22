@@ -3,35 +3,22 @@
   "name": "codex-client-guard",
   "displayName": "Codex 客户端护盾",
   "publisher": "tianpeng",
-  "version": "0.1.1",
-  "description": "在 attempt 阶段以零正文拷贝方式基于官方 Codex 客户端请求特征限制 OpenAI OAuth（Codex）渠道访问，支持细粒度类别控制、严格版本校验、影子审计与内置管理页",
+  "version": "0.2.0",
+  "description": "按客户端特征保护 OpenAI OAuth 账号，支持请求完成审计与账号调度过滤",
   "license": "Apache-2.0",
   "author": "tianpeng-dev",
   "engines": {
-    "codex-proxy-rs": ">=3.68.0-rc.1, <4.0.0"
+    "codex-proxy-rs": ">=3.68.0-rc.4, <4.0.0"
   },
   "main": "bin/plugin",
   "runtime": "trustedProcess",
   "icon": "assets/icon.svg",
   "contributes": {
-    "middleware": {
-      "version": 6,
-      "stages": [
-        "attempt"
-      ],
-      "inputFormats": [
-        "openai",
-        "chat_completions",
-        "anthropic"
-      ],
-      "outputFormats": [
-        "openai",
-        "chat_completions",
-        "anthropic"
-      ],
-      "omitBodyAt": [
-        "attempt"
-      ]
+    "observer": {
+      "version": 2
+    },
+    "scheduler": {
+      "version": 4
     },
     "management": {
       "version": 2
@@ -48,14 +35,13 @@
       },
       "dryRun": {
         "type": "boolean",
-        "title": "影子模式（仅记录不拦截）",
-        "description": "开启后仅记录命中的非 Codex 请求到审计日志，不会拒绝请求；首次上线建议先开启观察",
-        "default": false
+        "title": "初始影子模式，建议填 true，启用前仅订阅请求完成事件",
+        "description": "开启后仅记录命中的非 Codex 请求到审计日志，不会拒绝请求；首次上线建议先开启观察"
       },
       "missingContextPolicy": {
         "type": "string",
         "title": "缺少原始入口头快照时的策略",
-        "description": "仅影响外部请求缺失入口快照的异常情况（宿主内部调用始终放行）",
+        "description": "外部请求缺少可用请求头时的处理方式，无入口上下文的内部任务直接委托宿主",
         "enum": [
           "allow_and_warn",
           "block"
@@ -113,7 +99,7 @@
       "extraAllowedUaPrefixes": {
         "type": "array",
         "title": "静态放行 UA 前缀白名单",
-        "description": "命中任意前缀（大小写不敏感，至少 4 字符且不能为泛化词 codex）的 User-Agent 将放行；也可在管理页动态维护",
+        "description": "只补充未识别的客户端，不能覆盖禁用类别或禁止前缀",
         "maxItems": 64,
         "items": {
           "type": "string",
@@ -186,7 +172,10 @@
         "description": "v0.1.1 起账号类型无法确认时始终告警放行，避免误伤 API Key 上游"
       }
     },
-    "additionalProperties": false
+    "additionalProperties": false,
+    "required": [
+      "dryRun"
+    ]
   },
   "resources": {
     "assets/icon.svg": "image/svg+xml",
@@ -490,6 +479,132 @@
       "maximumRecords": 4,
       "maximumBytes": 262144,
       "maximumValueBytes": 262144,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "policy",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "config",
+          "rules"
+        ],
+        "properties": {
+          "config": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "missingContextPolicy": {
+                "type": "string",
+                "enum": [
+                  "allow_and_warn",
+                  "block"
+                ]
+              },
+              "allowDesktop": {
+                "type": "boolean"
+              },
+              "allowCli": {
+                "type": "boolean"
+              },
+              "allowIde": {
+                "type": "boolean"
+              },
+              "allowSdk": {
+                "type": "boolean"
+              },
+              "allowRemote": {
+                "type": "boolean"
+              },
+              "strictMode": {
+                "type": "boolean"
+              },
+              "allowRemoteWithoutVersion": {
+                "type": "boolean"
+              },
+              "blockChatCompletions": {
+                "type": "boolean"
+              },
+              "extraAllowedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 128
+                }
+              },
+              "blockedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 128
+                }
+              },
+              "logRejections": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "enabled",
+              "dryRun",
+              "missingContextPolicy",
+              "allowDesktop",
+              "allowCli",
+              "allowIde",
+              "allowSdk",
+              "allowRemote",
+              "strictMode",
+              "allowRemoteWithoutVersion",
+              "blockChatCompletions",
+              "extraAllowedUaPrefixes",
+              "blockedUaPrefixes",
+              "logRejections"
+            ],
+            "additionalProperties": false
+          },
+          "rules": {
+            "type": "object",
+            "required": [
+              "extraAllowedUaPrefixes",
+              "extraBlockedUaPrefixes"
+            ],
+            "properties": {
+              "extraAllowedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 128
+                }
+              },
+              "extraBlockedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 128
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 1,
+      "maximumBytes": 196608,
+      "maximumValueBytes": 196608,
       "migratesFrom": []
     }
   ]

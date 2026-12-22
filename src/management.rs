@@ -1,3 +1,4 @@
+//! 注册隔离管理页与策略、审计和模拟接口
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -39,6 +40,7 @@ pub fn registration() -> ManagementRegistration {
     ManagementRegistration {
         routes: vec![
             get("api/overview"),
+            post("api/policy"),
             post("api/rules"),
             post("api/rules/reload"),
             post("api/audit/clear"),
@@ -54,10 +56,7 @@ pub fn registration() -> ManagementRegistration {
         pages: vec![ManagementPage {
             id: "codex-client-guard".to_owned(),
             title: "Codex 客户端护盾".to_owned(),
-            description: Some(
-                "限制 OpenAI OAuth（Codex）渠道客户端特征，查看运行健康、拦截审计与规则模拟"
-                    .to_owned(),
-            ),
+            description: Some("管理 OpenAI OAuth 账号的客户端访问策略".to_owned()),
             entry: "web/index.html".to_owned(),
             icon: None,
         }],
@@ -97,7 +96,7 @@ impl From<PluginFault> for ApiError {
             Self::new(
                 409,
                 "conflict",
-                "动态规则已被其他会话修改，请刷新最新规则并合并后再保存",
+                "策略已在其他页面更新，请重新载入并合并改动",
             )
         } else {
             Self::new(502, "host_callback", "宿主状态读写未完成")
@@ -131,7 +130,8 @@ async fn route(
 
     match (call.request.method.as_str(), call.request.path.as_str()) {
         ("GET", "api/overview") => overview(config, store, &call).await,
-        ("POST", "api/rules") => update_rules(store, &call).await,
+        ("POST", "api/policy") => update_policy(store, &call).await,
+        ("POST", "api/rules") => update_rules(config, store, &call).await,
         ("POST", "api/rules/reload") => reload_rules(store, &call).await,
         ("POST", "api/audit/clear") => clear_audit(store, &call).await,
         ("POST", "api/simulate") => simulate(config, store, &call).await,
@@ -148,7 +148,7 @@ async fn overview(
     let audit = store.snapshot_audit(&call.host).await;
     let health = store.health_metrics().await;
     json_reply(&json!({
-        "config": config,
+        "config": rules.config.as_ref().unwrap_or(config), "initialConfig":config,
         "rules": rules.rules,
         "rulesVersion": rules.version,
         "rulesLoadState": rules.load_state,
@@ -167,24 +167,62 @@ struct RulesPayload {
     extra_blocked_ua_prefixes: Vec<String>,
 }
 
-async fn update_rules(store: &GuardStore, call: &TypedCall<ManagementRequest>) -> ApiResult {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PolicyPayload {
+    #[serde(deserialize_with = "Option::deserialize")]
+    expected_version: Option<u64>,
+    config: serde_json::Value,
+    rules: DynamicRules,
+}
+
+async fn update_policy(store: &GuardStore, call: &TypedCall<ManagementRequest>) -> ApiResult {
+    let payload: PolicyPayload = serde_json::from_slice(&call.payload)
+        .map_err(|_| ApiError::invalid("请提交完整策略与版本号"))?;
+    let config = GuardConfig::from_value(&payload.config).map_err(ApiError::invalid)?;
+    let keys = serde_json::to_value(&config).map_err(|_| ApiError::invalid("配置无效"))?;
+    if keys
+        .as_object()
+        .is_none_or(|map| map.keys().any(|k| payload.config.get(k).is_none()))
+    {
+        return Err(ApiError::invalid("请提交完整策略"));
+    }
+    let saved = store
+        .save_policy(&call.host, payload.expected_version, config, payload.rules)
+        .await
+        .map_err(save_error)?;
+    json_reply(&json!({"config":saved.config,"rules":saved.rules,"rulesVersion":saved.version}))
+}
+fn save_error(err: SaveRulesError) -> ApiError {
+    match err {
+        SaveRulesError::Validation(msg) => ApiError::invalid(msg),
+        SaveRulesError::Host(fault) => ApiError::from(fault),
+    }
+}
+async fn update_rules(
+    config: &GuardConfig,
+    store: &GuardStore,
+    call: &TypedCall<ManagementRequest>,
+) -> ApiResult {
     let payload: RulesPayload = serde_json::from_slice(&call.payload)
         .map_err(|err| ApiError::invalid(format!("规则提交格式无效，须包含完整字段: {err}")))?;
 
     let saved = store
-        .save_rules(
+        .save_policy(
             &call.host,
             payload.expected_version,
+            store
+                .get_rules(&call.host)
+                .await
+                .config
+                .unwrap_or_else(|| config.clone()),
             DynamicRules {
                 extra_allowed_ua_prefixes: payload.extra_allowed_ua_prefixes,
                 extra_blocked_ua_prefixes: payload.extra_blocked_ua_prefixes,
             },
         )
         .await
-        .map_err(|err| match err {
-            SaveRulesError::Validation(msg) => ApiError::invalid(msg),
-            SaveRulesError::Host(fault) => ApiError::from(fault),
-        })?;
+        .map_err(save_error)?;
 
     json_reply(&json!({
         "rules": saved.rules,
@@ -259,6 +297,7 @@ async fn simulate(
         .map_err(|err| ApiError::invalid(format!("模拟请求格式无效: {err}")))?;
     let rules = store.get_rules(&call.host).await;
 
+    let config = rules.config.as_ref().unwrap_or(config);
     let mut synthetic_headers = Vec::with_capacity(4);
     if !payload.user_agent.trim().is_empty() {
         synthetic_headers.push(MiddlewareHeader {
@@ -290,7 +329,9 @@ async fn simulate(
 
     let (effective_action, scope_reason) = if !config.enabled {
         ("bypassed_disabled", "护盾总开关已关闭")
-    } else if payload.operation.eq_ignore_ascii_case("query") {
+    } else if payload.operation.eq_ignore_ascii_case("query")
+        || crate::policy::catalog(payload.endpoint.split('?').next().unwrap_or_default())
+    {
         ("bypassed_query", "只读目录/查询请求始终放行")
     } else if !GuardConfig::is_protected_provider(Some(payload.provider.as_str())) {
         ("bypassed_provider", "非 OpenAI 渠道，不受本插件限制")
@@ -309,7 +350,7 @@ async fn simulate(
     } else if config.dry_run {
         ("dry_run", "影子模式：记录违规但放行")
     } else {
-        ("blocked", "返回宿主原生 HTTP 403 policy_denied")
+        ("blocked", "排除 OAuth 候选，仅有受保护账号时返回 403")
     };
 
     json_reply(&json!({
