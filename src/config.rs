@@ -12,13 +12,18 @@ pub enum FingerprintMode {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AccountScope {
+pub enum KeyScope {
     #[default]
     All,
     Include,
     Exclude,
 }
 
+// CPR allocates public key_ IDs independently of the client credential.
+pub fn key_id(s: &str) -> bool {
+    s.strip_prefix("key_")
+        .is_some_and(|suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 pub fn header_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
@@ -85,8 +90,8 @@ pub struct GuardConfig {
     pub require_codex_header: bool,
     pub require_session: bool,
     pub require_thread: bool,
-    pub account_scope: AccountScope,
-    pub account_ids: Vec<String>,
+    pub key_scope: KeyScope,
+    pub client_key_ids: Vec<String>,
     pub fingerprint_rules: Vec<String>,
     pub fingerprint_mode: FingerprintMode,
     pub min_core: String,
@@ -132,8 +137,8 @@ impl Default for GuardConfig {
             require_codex_header: true,
             require_session: false,
             require_thread: false,
-            account_scope: AccountScope::All,
-            account_ids: vec![],
+            key_scope: KeyScope::All,
+            client_key_ids: vec![],
             fingerprint_rules: vec![],
             fingerprint_mode: FingerprintMode::default(),
             min_core: String::default(),
@@ -160,19 +165,33 @@ impl Default for GuardConfig {
 impl GuardConfig {
     /// Parse and validate configuration delivered by the host during handshake.
     pub fn from_value(value: &serde_json::Value) -> Result<Self, String> {
-        let config: Self = if value.is_null() {
+        let mut normalized = value.clone();
+        if let Some(c) = normalized.as_object_mut() {
+            if let Some(scope) = c.remove("accountScope")
+                && scope != "all"
+                && !c.contains_key("keyScope")
+            {
+                c.insert("enabled".into(), false.into());
+                c.insert("dryRun".into(), true.into());
+            }
+            c.remove("accountIds");
+        }
+        let config: Self = if normalized.is_null() {
             Self::default()
         } else {
-            serde_json::from_value(value.clone())
+            serde_json::from_value(normalized)
                 .map_err(|err| format!("invalid plugin configuration: {err}"))?
         };
         config.validated()
     }
     pub fn in_scope(&self, id: &str) -> bool {
-        match self.account_scope {
-            AccountScope::All => true,
-            AccountScope::Include => self.account_ids.iter().any(|a| a == id),
-            AccountScope::Exclude => !self.account_ids.iter().any(|a| a == id),
+        if self.key_scope != KeyScope::All && !key_id(id) {
+            return false;
+        }
+        match self.key_scope {
+            KeyScope::All => true,
+            KeyScope::Include => self.client_key_ids.iter().any(|a| a == id),
+            KeyScope::Exclude => !self.client_key_ids.iter().any(|a| a == id),
         }
     }
     pub fn validated(self) -> Result<Self, String> {
@@ -180,14 +199,14 @@ impl GuardConfig {
         config.extra_allowed_ua_prefixes =
             validate_allow_prefixes(&config.extra_allowed_ua_prefixes)?;
         config.blocked_ua_prefixes = validate_block_prefixes(&config.blocked_ua_prefixes)?;
-        if config.account_ids.len() > 256
-            || (config.account_scope != AccountScope::All && config.account_ids.is_empty())
-            || config.account_ids.iter().any(|id| !header_name(id))
+        if config.client_key_ids.len() > 256
+            || (config.key_scope != KeyScope::All && config.client_key_ids.is_empty())
+            || config.client_key_ids.iter().any(|id| !key_id(id))
         {
-            return Err("指定范围请填写 1 至 256 个有效的账号 ID".into());
+            return Err("请选择 1 至 256 个客户端 Key，请勿填写密钥值".into());
         }
         let mut seen = std::collections::HashSet::new();
-        config.account_ids.retain(|id| seen.insert(id.clone()));
+        config.client_key_ids.retain(|id| seen.insert(id.clone()));
         if config.fingerprint_rules.len() > 32 {
             return Err("指纹规则最多 32 行".into());
         }

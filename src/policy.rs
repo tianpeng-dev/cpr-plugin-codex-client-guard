@@ -27,6 +27,27 @@ fn endpoint(ctx: &RequestContext) -> &str {
 pub(crate) fn catalog(path: &str) -> bool {
     matches!(path, "/v1/models" | "/v1/usage") || path.starts_with("/v1/models/")
 }
+// SDK v7 omits the client ID from AccountScheduleRequest. Only for a would-be
+// denial under a selective policy, resolve it via CPR's local verification RPC.
+// Never store the credential or trust caller-supplied identity labels.
+async fn caller_id(host: &HostClient, ctx: &RequestContext) -> Option<String> {
+    let mut auth = ctx
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("authorization"));
+    let raw = std::str::from_utf8(&auth.next()?.value).ok()?;
+    if auth.next().is_some() || raw.trim().is_empty() {
+        return None;
+    }
+    let verified = host
+        .verify_client(gateway_plugin_sdk::call::data::VerifyClientRequest {
+            authorization: raw.to_owned(),
+        })
+        .await
+        .ok()?;
+    crate::config::key_id(&verified.client_key_id).then_some(verified.client_key_id)
+}
+
 impl Guard {
     async fn protected(&self, host: &HostClient, id: &str) -> bool {
         let kind = AccountClassifier
@@ -90,11 +111,20 @@ impl Guard {
         if result.allowed || (result.reason == "unrecognized_client" && cfg.observe_unknown) {
             return delegate();
         }
+        let mut client_key_id = String::new();
+        if cfg.key_scope != crate::config::KeyScope::All {
+            let Some(id) = caller_id(&call.host, ctx).await else {
+                self.store.record_unresolved_key();
+                return delegate();
+            };
+            if !cfg.in_scope(&id) {
+                return delegate();
+            }
+            client_key_id = id;
+        }
         let mut excluded = Vec::new();
         for candidate in &req.candidates {
-            if cfg.in_scope(&candidate.account_id)
-                && self.protected(&call.host, &candidate.account_id).await
-            {
+            if self.protected(&call.host, &candidate.account_id).await {
                 excluded.push(candidate.account_id.clone());
             }
         }
@@ -116,7 +146,7 @@ impl Guard {
                 action: AuditAction::Blocked,
                 category: result.category.as_str().into(),
                 reason: result.reason.into(),
-                client_key_id: String::new(),
+                client_key_id,
                 provider: Some(req.provider.clone()),
                 account_id: None,
                 model: req.model.as_ref().map(|s| truncate_utf8(s, 128)),
@@ -146,10 +176,20 @@ impl Guard {
         };
         let policy = self.store.get_rules(&call.host).await;
         let cfg = policy.config.as_ref().unwrap_or(&self.initial);
+        if cfg.enabled && cfg.key_scope != crate::config::KeyScope::All && !catalog(endpoint(ctx)) {
+            let key = event.client_key_id.as_deref().unwrap_or_default();
+            if !crate::config::key_id(key) {
+                self.store.record_unresolved_key();
+                return done();
+            }
+            if !cfg.in_scope(key) {
+                return done();
+            }
+        }
         let Some(result) = self.inspect(ctx, &policy) else {
             return done();
         };
-        if !cfg.in_scope(id) || !self.protected(&call.host, id).await {
+        if !self.protected(&call.host, id).await {
             return done();
         }
         if cfg.fingerprint_mode != crate::config::FingerprintMode::Off {

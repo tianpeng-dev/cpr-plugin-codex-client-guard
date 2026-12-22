@@ -145,8 +145,8 @@
               <summary>更多操作</summary>
               <div class="actions">
                 <button id="clear" class="danger" disabled>
-                  重置统计与命中记录</button
-                ><button id="downgrade" class="quiet">准备回退旧版</button>
+                  重置统计与命中记录
+                </button>
               </div>
             </details>
           </details>
@@ -163,17 +163,17 @@
                 </select></label
               >
               <label
-                >账号<select id="accountKind">
+                >上游认证<select id="accountKind">
                   <option value="oauth">OAuth</option>
                   <option value="api_key">API Key</option>
                   <option value="unknown">未知类型</option>
                 </select></label
               >
               <label
-                >模拟账号 ID<input
-                  id="simAccount"
-                  placeholder="指定账号范围时填写"
-              /></label>
+                >客户端 API Key<select id="simKey">
+                  <option value="">未指定</option>
+                </select></label
+              >
               <label
                 >额外指纹头<input
                   id="simHeaders"
@@ -240,48 +240,39 @@
         <div class="panel">
           <nav aria-label="策略分区">
             <button data-panel="access">客户端</button
-            ><button data-panel="accounts">账号</button
+            ><button data-panel="keys">API Key</button
             ><button data-panel="lists">名单</button
             ><button data-panel="verification">验证</button
             ><button data-panel="advanced">高级</button>
           </nav>
           <div id="access" class="switchGrid"></div>
-          <div id="accounts" hidden>
+          <div id="keys" hidden>
             <label class="setting"
               ><span
-                >保护范围<small
-                  >仅适用于 OpenAI OAuth，范围外不检查、不计入统计。</small
+                >生效范围<small
+                  >按调用方的 API Key 筛选。仅检查发往 OpenAI OAuth
+                  的请求。</small
                 ></span
               >
-              <select id="accountScope">
-                <option value="all">全部账号</option>
-                <option value="include">仅选中账号</option>
-                <option value="exclude">排除选中账号</option>
+              <select id="keyScope">
+                <option value="all">全部 Key</option>
+                <option value="include">仅选中的 Key</option>
+                <option value="exclude">排除选中的 Key</option>
               </select></label
             >
             <div id="selection" hidden>
               <div class="grid">
                 <label class="full"
-                  >筛选已加载的账号<input
+                  >选择客户端 Key <small id="selectedCount"></small
+                  ><input
                     type="search"
-                    id="searchAccounts"
-                    placeholder="搜索名称或 ID"
+                    id="searchKeys"
+                    placeholder="搜索 Key 名称或 ID"
                 /></label>
               </div>
               <div id="choices"></div>
-              <button id="loadAccounts" class="link">加载账号</button>
-              <details id="manual">
-                <summary id="selectedCount">已选 0 个账号</summary>
-                <div class="grid">
-                  <label class="full"
-                    >账号 ID，每行一个，最多 256 个<textarea
-                      rows="3"
-                      id="accountIds"
-                      spellcheck="false"
-                    ></textarea>
-                  </label>
-                </div>
-              </details>
+              <button id="loadKeys" class="link">加载 Key</button>
+              <textarea id="clientKeyIds" hidden></textarea>
             </div>
             <p id="scopeError" role="alert" class="danger"></p>
           </div>

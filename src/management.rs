@@ -46,7 +46,7 @@ pub fn registration() -> ManagementRegistration {
             post("api/rules/reload"),
             post("api/audit/clear"),
             post("api/insights/downgrade"),
-            post("api/accounts"),
+            post("api/keys"),
             post("api/simulate"),
         ],
         resources: ["web/index.html", "web/app.js", "web/app.css"]
@@ -167,15 +167,14 @@ async fn route(
             json_reply(&json!({"paused":true}))
         }
         ("POST", "api/audit/clear") => clear_audit(store, &call).await,
-        ("POST", "api/accounts") => accounts(&call).await,
+        ("POST", "api/keys") => keys(&call).await,
         ("POST", "api/simulate") => simulate(config, store, &call).await,
         _ => Err(ApiError::new(404, "not_found", "未找到管理接口")),
     }
 }
 
-async fn accounts(call: &TypedCall<ManagementRequest>) -> ApiResult {
-    use crate::account_cache::{AccountClassification, classify_runtime_account};
-    use gateway_plugin_sdk::call::host::{AUTH_LIST, AuthListRequest, AuthListResult};
+async fn keys(call: &TypedCall<ManagementRequest>) -> ApiResult {
+    use gateway_plugin_sdk::call::host::{KEYS_LIST, KeyListRequest, KeyListResult};
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Page {
@@ -183,35 +182,28 @@ async fn accounts(call: &TypedCall<ManagementRequest>) -> ApiResult {
     }
     let page: Page =
         serde_json::from_slice(&call.payload).map_err(|_| ApiError::invalid("分页无效"))?;
-    if page.cursor.as_ref().is_some_and(|c| c.len() > 1024) {
+    if page.cursor.as_ref().is_some_and(|c| c.len() > 2048) {
         return Err(ApiError::invalid("分页无效"));
     }
-    let query = AuthListRequest {
-        provider_id: Some("openai".into()),
+    let unavailable = || ApiError::new(502, "key_list", "无法加载客户端 Key，请重试");
+    let query = KeyListRequest {
         cursor: page.cursor,
         limit: 50,
     };
-    let unavailable = || ApiError::new(502, "account_list", "无法加载账号，请手动输入 ID");
     let reply = call
         .host
         .call(
-            AUTH_LIST,
-            json!({}),
-            serde_json::to_vec(&query).map_err(|_| unavailable())?,
+            KEYS_LIST,
+            serde_json::to_value(query).map_err(|_| unavailable())?,
+            Vec::new(),
         )
         .await
         .map_err(|_| unavailable())?;
-    if reply.result != json!({}) {
+    if !reply.payload.is_empty() {
         return Err(unavailable());
     }
-    let list: AuthListResult = serde_json::from_slice(&reply.payload).map_err(|_| unavailable())?;
-    let accounts: Vec<_> = list
-        .accounts
-        .iter()
-        .filter(|a| classify_runtime_account(a) == AccountClassification::OpenAiOAuth)
-        .map(|a| json!({"id":a.account_id,"name":a.name,"enabled":a.enabled}))
-        .collect();
-    json_reply(&json!({"accounts":accounts,"nextCursor":list.next_cursor}))
+    let list: KeyListResult = serde_json::from_value(reply.result).map_err(|_| unavailable())?;
+    json_reply(&json!({"keys":list.keys,"nextCursor":list.next_cursor}))
 }
 
 async fn overview(
@@ -334,7 +326,7 @@ async fn clear_audit(store: &GuardStore, call: &TypedCall<ManagementRequest>) ->
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SimulatePayload {
     #[serde(default)]
-    account_id: String,
+    client_key_id: String,
     #[serde(default)]
     custom_headers: Vec<String>,
     #[serde(default)]
@@ -488,12 +480,12 @@ async fn simulate(
             "bypassed_non_oauth",
             "仅限制已确认的 OAuth 账号，API Key 上游放行",
         )
-    } else if config.account_scope != crate::config::AccountScope::All
-        && payload.account_id.trim().is_empty()
+    } else if config.key_scope != crate::config::KeyScope::All
+        && !crate::config::key_id(payload.client_key_id.trim())
     {
-        return Err(ApiError::invalid("请填写模拟账号 ID"));
-    } else if !config.in_scope(payload.account_id.trim()) {
-        ("bypassed_scope", "账号不在保护范围内")
+        return Err(ApiError::invalid("请选择模拟使用的客户端 Key"));
+    } else if !config.in_scope(payload.client_key_id.trim()) {
+        ("bypassed_scope", "客户端 Key 不在保护范围内")
     } else if synthetic_headers.is_empty()
         && config.missing_context_policy == crate::config::FallbackPolicy::AllowAndWarn
     {

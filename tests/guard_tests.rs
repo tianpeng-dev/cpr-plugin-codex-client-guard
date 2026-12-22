@@ -86,7 +86,7 @@ fn sample_runtime_account(
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
-    assert_eq!(parsed.version.to_string(), "0.5.0");
+    assert_eq!(parsed.version.to_string(), "0.5.1");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -586,6 +586,32 @@ impl MockHost {
 
     async fn handle_callback(&mut self, cb_id: u64, method: &str, params: Value, payload: Vec<u8>) {
         match method {
+            "host.client.verify" => {
+                assert_eq!(params, json!({}));
+                let data: Value = serde_json::from_slice(&payload).unwrap();
+                let key = match data["authorization"].as_str().unwrap() {
+                    "Bearer local-a" => KEY_A,
+                    "Bearer local-b" => KEY_B,
+                    _ => panic!("unexpected fixture"),
+                };
+                write_frame(
+                    &mut self.writer,
+                    &Frame {
+                        message: Message::Result {
+                            id: cb_id,
+                            result: json!({}),
+                        },
+                        payload: serde_json::to_vec(&json!({"client_key_id":key})).unwrap(),
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            "host.keys.list" => {
+                assert!(payload.is_empty());
+                assert_eq!(params, json!({"limit":50,"cursor":null}));
+                write_frame(&mut self.writer,&Frame::control(Message::Result{id:cb_id,result:json!({"keys":[{"id":KEY_A,"name":"Key A","enabled":true}],"next_cursor":"next"})})).await.unwrap();
+            }
             AUTH_GET_RUNTIME => {
                 self.auth_calls += 1;
                 // Strictly verify CPR binary payload contract: params == {}, request in payload.
@@ -1001,9 +1027,19 @@ impl MockHost {
         }
     }
     async fn observe(&mut self, id: u64, ua: &str, account: &str, operation: &str) {
+        self.observe_key(id, ua, account, operation, None).await
+    }
+    async fn observe_key(
+        &mut self,
+        id: u64,
+        ua: &str,
+        account: &str,
+        operation: &str,
+        key: Option<&str>,
+    ) {
         let frame=self.call(id,"observer.observe",Stage::Observation,Some(context(ua)),json!({"event":"request_completed","data":{
             "event_id":format!("e{id}"),"request_id":format!("r{id}"),"config_revision":4,"operation":operation,
-            "account_id":account,"provider":"openai","completed_at_ms":125,"usage":{},
+            "client_key_id":key,"account_id":account,"provider":"openai","completed_at_ms":125,"usage":{},
             "terminal":{"outcome":"succeeded","send_state":"sent","attempt_count":2}
         }}),vec![]).await;
         assert!(matches!(frame.message, Message::Result { .. }), "{frame:?}");
@@ -1475,58 +1511,136 @@ fn custom_fingerprints_are_header_names_and_scoped_conjunctions() {
         );
     }
     for p in [
-        json!({"accountScope":"include"}),
-        json!({"accountScope":"exclude","accountIds":["bad id"]}),
-        json!({"accountIds":vec!["id";257]}),
+        json!({"keyScope":"include"}),
+        json!({"keyScope":"exclude","clientKeyIds":["bad id"]}),
+        json!({"clientKeyIds":vec!["id";257]}),
     ] {
         assert!(GuardConfig::from_value(&p).is_err())
     }
 }
 
+const KEY_A: &str = "key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const KEY_B: &str = "key_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 #[tokio::test]
 async fn scopes_match_simulator_scheduler_and_completed_samples() {
-    for (scope, list) in [("include", "acct"), ("exclude", "other")] {
-        let c=GuardConfig::from_value(&json!({"accountScope":scope,"accountIds":[list],"dryRun":false,"observeUnknown":false,"requireCodexHeader":false,"fingerprintRules":["app_server: x-required"]})).unwrap();
+    for (scope, list) in [("include", KEY_A), ("exclude", KEY_B)] {
+        let c=GuardConfig::from_value(&json!({"keyScope":scope,"clientKeyIds":[list],"dryRun":false,"observeUnknown":false,"requireCodexHeader":false,"fingerprintRules":["app_server: x-required"]})).unwrap();
         let (mut h, t) = MockHost::start(c).await;
         h.seed();
-        h.accounts.insert(
-            "other".into(),
-            sample_runtime_account("other", "openai", "oauth"),
-        );
+        let ctx = |s| {
+            Some(request_context(vec![
+                hdr("user-agent", "curl/8"),
+                hdr("authorization", s),
+            ]))
+        };
         assert_eq!(
-            h.schedule(1, Some(context("curl/8")), &["acct", "other", "key"])
-                .await,
+            h.schedule(1, ctx("Bearer local-a"), &["acct", "key"]).await,
             json!({"decision":"delegate_filtered","exclude_account_ids":["acct"]})
         );
+        let calls = h.auth_calls;
+        assert_eq!(
+            h.schedule(3, ctx("Bearer local-b"), &["acct"]).await["decision"],
+            "delegate"
+        );
+        assert_eq!(
+            h.schedule(5, Some(context("curl/8")), &["acct"]).await["decision"],
+            "delegate"
+        );
+        assert_eq!(h.auth_calls, calls);
         let (_, p) = h
             .manage(
-                3,
+                7,
                 "api/simulate",
-                json!({"accountId":"other","userAgent":"curl/8"}),
+                json!({"clientKeyId":KEY_B,"userAgent":"curl/8"}),
             )
             .await;
         assert_eq!(p["effectiveAction"], "bypassed_scope");
-        let (_,p)=h.manage(5,"api/simulate",json!({"accountId":"acct","userAgent":"codex-app-server-sdk/0.179.0","customHeaders":["X-Required"]})).await;
+        let (_,p)=h.manage(9,"api/simulate",json!({"clientKeyId":KEY_A,"userAgent":"codex-app-server-sdk/0.179.0","customHeaders":["X-Required"]})).await;
         assert_eq!(p["fingerprint"], true);
         assert_eq!(p["effectiveAction"], "allowed");
-        h.observe(7, "codex-app-server/0.179.0", "acct", "generate")
+        h.observe_key(
+            11,
+            "codex-app-server/0.179.0",
+            "acct",
+            "generate",
+            Some(KEY_A),
+        )
+        .await;
+        h.observe_key(
+            13,
+            "codex-app-server-sdk/0.179.0",
+            "acct",
+            "generate",
+            Some(KEY_B),
+        )
+        .await;
+        h.observe_key(15, REAL_WINDOWS_DESKTOP_UA, "acct", "generate", Some(KEY_A))
             .await;
-        h.observe(9, "codex-app-server-sdk/0.179.0", "other", "generate")
+        h.observe_key(
+            17,
+            "codex-app-server/0.179.0",
+            "key",
+            "generate",
+            Some(KEY_A),
+        )
+        .await;
+        h.observe(19, "codex-app-server/0.179.0", "acct", "generate")
             .await;
-        h.observe(11, REAL_WINDOWS_DESKTOP_UA, "acct", "generate")
-            .await;
-        h.observe(13, "codex-app-server/0.179.0", "key", "generate")
-            .await;
-        let s = h.overview(15).await["insights"]["session"].clone();
+        let o = h.overview(21).await;
+        let s = &o["insights"]["session"];
         assert_eq!(s["totalChecked"], 2);
         assert_eq!(s["fingerprints"]["samples"], 1);
         assert_eq!(
             s["fingerprints"]["byClient"]["app_server"],
             json!([1, 0, 1])
         );
-        assert_eq!(s["review"], 0);
+        assert_eq!(o["health"]["unresolvedKeyCount"], 2);
+        let (_, k) = h.manage(23, "api/keys", json!({})).await;
+        assert_eq!(
+            k,
+            json!({"keys":[{"id":KEY_A,"name":"Key A","enabled":true}],"nextCursor":"next"})
+        );
         h.shutdown(t).await;
     }
+}
+#[tokio::test]
+async fn old_upstream_selection_never_becomes_a_key_filter() {
+    let (mut h, t) = MockHost::start(GuardConfig::default()).await;
+    h.state.insert(("policy5".into(),"current".into()),(json!({"config":{"accountScope":"include","accountIds":["acct_old"],"dryRun":false},"rules":DynamicRules::default()}),2));
+    let o = h.overview(1).await;
+    assert_eq!(o["config"]["enabled"], false);
+    assert_eq!(o["config"]["dryRun"], true);
+    assert_eq!(o["config"]["clientKeyIds"], json!([]));
+    assert!(
+        GuardConfig::from_value(&json!({"keyScope":"include","clientKeyIds":["acct_old"]}))
+            .is_err()
+    );
+    h.shutdown(t).await;
+}
+#[tokio::test]
+async fn selected_shadow_skips_verification_and_catalog() {
+    let c = GuardConfig::from_value(
+        &json!({"keyScope":"include","clientKeyIds":[KEY_A],"observeUnknown":false}),
+    )
+    .unwrap();
+    let (mut h, t) = MockHost::start(c).await;
+    assert_eq!(
+        h.schedule(
+            1,
+            Some(request_context(vec![
+                hdr("user-agent", "curl/8"),
+                hdr("authorization", "never verified")
+            ])),
+            &["acct"]
+        )
+        .await["decision"],
+        "delegate"
+    );
+    h.observe_key(3, "curl/8", "acct", "query", Some(KEY_A))
+        .await;
+    assert_eq!(h.auth_calls, 0);
+    assert_eq!(h.overview(5).await["audit"]["totalChecked"], 0);
+    h.shutdown(t).await;
 }
 #[tokio::test]
 async fn fingerprint_hit_review_is_not_a_potential_increment() {

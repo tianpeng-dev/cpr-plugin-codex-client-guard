@@ -4,7 +4,13 @@ const { pathToFileURL } = require("node:url");
 const { resolve } = require("node:path");
 const assert = require("node:assert/strict");
 const manifest = require("../plugin.json");
-const config = { dryRun: true, minCore: "", maxCore: "" };
+const config = {
+  keyScope: "all",
+  clientKeyIds: [],
+  dryRun: true,
+  minCore: "",
+  maxCore: "",
+};
 for (const [key, option] of Object.entries(
   manifest.configurationSchema.properties,
 )) {
@@ -64,11 +70,17 @@ for (const [key, option] of Object.entries(
     await page.exposeFunction("bridgeTest", ({ method, path, body }) => {
       let result = data,
         status = 200;
-      if (path === "api/accounts")
+      if (path === "api/keys")
         return {
           status,
           result: {
-            accounts: [{ id: "acct_demo", name: "Demo", enabled: true }],
+            keys: [
+              {
+                id: "key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                name: "Demo",
+                enabled: true,
+              },
+            ],
             nextCursor: null,
           },
         };
@@ -165,13 +177,17 @@ for (const [key, option] of Object.entries(
     assert(await page.isChecked("#allowExec"));
     assert(await page.isChecked("#allowAppServer"));
     await click("#allowSdk");
-    await click("[data-panel=accounts]");
-    await page.selectOption("#accountScope", "include");
+    await click("[data-panel=keys]");
+    await page.selectOption("#keyScope", "include");
     assert(await page.isDisabled("#save"));
+    await page.getByText("Demo", { exact: false }).first().waitFor();
     await click("#choices input");
-    assert.equal(await page.inputValue("#accountIds"), "acct_demo");
+    assert.equal(
+      await page.inputValue("#clientKeyIds"),
+      "key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
     assert(await page.isEnabled("#save"));
-    await page.fill("#searchAccounts", "Other");
+    await page.fill("#searchKeys", "Other");
     assert.equal(await page.locator("#choices input").count(), 0);
     await click("[data-panel=verification]");
     await click("#customFp summary");

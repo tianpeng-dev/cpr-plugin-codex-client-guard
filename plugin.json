@@ -3,7 +3,7 @@
   "name": "codex-client-guard",
   "displayName": "Codex 客户端护盾",
   "publisher": "tianpeng",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "按客户端特征保护 OpenAI OAuth 账号，支持请求完成审计与账号调度过滤",
   "license": "Apache-2.0",
   "author": "tianpeng-dev",
@@ -250,27 +250,6 @@
         "maxItems": 64,
         "default": []
       },
-      "accountScope": {
-        "type": "string",
-        "enum": [
-          "all",
-          "include",
-          "exclude"
-        ],
-        "title": "OpenAI OAuth 账号范围",
-        "default": "all"
-      },
-      "accountIds": {
-        "type": "array",
-        "maxItems": 256,
-        "items": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128
-        },
-        "title": "指定账号 ID",
-        "default": []
-      },
       "fingerprintRules": {
         "type": "array",
         "maxItems": 32,
@@ -281,6 +260,44 @@
         },
         "title": "请求头指纹规则",
         "default": []
+      },
+      "keyScope": {
+        "type": "string",
+        "enum": [
+          "all",
+          "include",
+          "exclude"
+        ],
+        "title": "客户端 API Key 范围"
+      },
+      "clientKeyIds": {
+        "type": "array",
+        "maxItems": 256,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": "客户端 Key ID（非密钥值）"
+      },
+      "accountIds": {
+        "type": "array",
+        "maxItems": 256,
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "title": "仅兼容旧配置，请保留原值（accountIds）"
+      },
+      "accountScope": {
+        "type": "string",
+        "enum": [
+          "all",
+          "include",
+          "exclude"
+        ],
+        "title": "仅兼容旧配置，请保留原值（accountScope）"
       }
     },
     "additionalProperties": false,
@@ -1275,6 +1292,228 @@
       "maximumRecords": 1,
       "maximumBytes": 262144,
       "maximumValueBytes": 262144,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "policy51",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "config",
+          "rules"
+        ],
+        "properties": {
+          "config": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "missingContextPolicy": {
+                "type": "string",
+                "enum": [
+                  "allow_and_warn",
+                  "block"
+                ]
+              },
+              "allowDesktop": {
+                "type": "boolean"
+              },
+              "allowCli": {
+                "type": "boolean"
+              },
+              "allowIde": {
+                "type": "boolean"
+              },
+              "allowSdk": {
+                "type": "boolean"
+              },
+              "allowRemote": {
+                "type": "boolean"
+              },
+              "strictMode": {
+                "type": "boolean"
+              },
+              "allowRemoteWithoutVersion": {
+                "type": "boolean"
+              },
+              "blockChatCompletions": {
+                "type": "boolean"
+              },
+              "extraAllowedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 128
+                }
+              },
+              "blockedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 128
+                }
+              },
+              "logRejections": {
+                "type": "boolean"
+              },
+              "allowExec": {
+                "type": "boolean"
+              },
+              "allowAppServer": {
+                "type": "boolean"
+              },
+              "allowMcp": {
+                "type": "boolean"
+              },
+              "observeUnknown": {
+                "type": "boolean"
+              },
+              "requireCodexHeader": {
+                "type": "boolean"
+              },
+              "requireSession": {
+                "type": "boolean"
+              },
+              "requireThread": {
+                "type": "boolean"
+              },
+              "fingerprintMode": {
+                "type": "string",
+                "enum": [
+                  "observe",
+                  "enforce",
+                  "off"
+                ]
+              },
+              "minCore": {
+                "type": "string",
+                "maxLength": 48
+              },
+              "maxCore": {
+                "type": "string",
+                "maxLength": 48
+              },
+              "allowPairs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "maxItems": 64
+              },
+              "denyPairs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "maxItems": 64
+              },
+              "fingerprintRules": {
+                "type": "array",
+                "maxItems": 32,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "keyScope": {
+                "type": "string",
+                "enum": [
+                  "all",
+                  "include",
+                  "exclude"
+                ]
+              },
+              "clientKeyIds": {
+                "type": "array",
+                "maxItems": 256,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              }
+            },
+            "required": [
+              "enabled",
+              "dryRun",
+              "missingContextPolicy",
+              "allowDesktop",
+              "allowCli",
+              "allowIde",
+              "allowSdk",
+              "allowRemote",
+              "strictMode",
+              "allowRemoteWithoutVersion",
+              "blockChatCompletions",
+              "extraAllowedUaPrefixes",
+              "blockedUaPrefixes",
+              "logRejections",
+              "allowExec",
+              "allowAppServer",
+              "allowMcp",
+              "observeUnknown",
+              "requireCodexHeader",
+              "requireSession",
+              "requireThread",
+              "fingerprintMode",
+              "minCore",
+              "maxCore",
+              "allowPairs",
+              "denyPairs",
+              "keyScope",
+              "clientKeyIds",
+              "fingerprintRules"
+            ],
+            "additionalProperties": false
+          },
+          "rules": {
+            "type": "object",
+            "required": [
+              "extraAllowedUaPrefixes",
+              "extraBlockedUaPrefixes"
+            ],
+            "properties": {
+              "extraAllowedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 128
+                }
+              },
+              "extraBlockedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 128
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 1,
+      "maximumBytes": 196608,
+      "maximumValueBytes": 196608,
       "migratesFrom": []
     }
   ]

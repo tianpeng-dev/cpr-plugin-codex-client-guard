@@ -196,13 +196,13 @@
     ["requireThread", "线程标识", "thread-id 或 thread_id"],
   ];
   const pairKeys = ["allowPairs", "denyPairs"],
-    listKeys = [...pairKeys, "accountIds", "fingerprintRules"],
+    listKeys = [...pairKeys, "clientKeyIds", "fingerprintRules"],
     scopeNames = {
-      all: "全部账号",
-      include: "仅选中账号",
-      exclude: "排除选中账号",
+      all: "全部 Key",
+      include: "仅选中的 Key",
+      exclude: "排除选中的 Key",
     },
-    scalarKeys = ["accountScope", "fingerprintMode", "minCore", "maxCore"];
+    scalarKeys = ["keyScope", "fingerprintMode", "minCore", "maxCore"];
   const fpNames = { observe: "仅观察", enforce: "按策略处理", off: "关闭" };
   const advanced = [
     [
@@ -283,8 +283,8 @@
   ];
   const labels = {
     mode: "运行模式",
-    accountScope: "保护范围",
-    accountIds: "指定账号",
+    keyScope: "生效范围",
+    clientKeyIds: "指定 Key",
     fingerprintRules: "自定义指纹",
     fingerprintMode: "指纹校验",
     minCore: "最低引擎版本",
@@ -326,7 +326,7 @@
       if (state) {
         $("edit").disabled = state.rulesLoadState !== "ready";
         $("clear").disabled = !state.audit.totalChecked;
-        $("downgrade").disabled = !!state.insights?.paused;
+
         if (!$("editor").hidden) dirty();
       }
     }
@@ -348,6 +348,7 @@
     $("no").focus();
   }
   function showPanel(id) {
+    if (id === "keys" && $("keyScope").value !== "all" && !loaded) loadKeys();
     for (const b of all("[data-panel]")) {
       const selected = b.dataset.panel === id;
       b.setAttribute("aria-pressed", String(selected));
@@ -398,12 +399,14 @@
     return result;
   }
   function describe(k, v) {
-    if (k === "accountScope") return scopeNames[v];
+    if (k === "keyScope") return scopeNames[v];
     if (k === "fingerprintMode") return fpNames[v];
     if (k === "minCore" || k === "maxCore") return v || "不限制";
     if (k === "mode") return modes[v][0];
     if (k === "missingContextPolicy")
       return v === "block" ? "按违规处理" : "放行并告警";
+    if (k === "clientKeyIds")
+      return v.map((id) => keyOptions.get(id)?.name || id).join("、") || "无";
     if (Array.isArray(v)) return v.join("、") || "无";
     return v ? "开启" : "关闭";
   }
@@ -411,16 +414,16 @@
     Object.keys(labels).filter((k) => !equal(from[k], to[k]));
   const rangeName = () =>
     ({ session: "本次启动", day: "最近 24 小时", history: "历史累计" })[range];
-  const accountOptions = new Map();
+  const keyOptions = new Map();
   let cursor = null,
     loaded = false,
     loading = false;
-  function renderAccounts() {
-    const q = $("searchAccounts").value.trim().toLowerCase(),
-      selected = new Set(lines("accountIds"));
+  function renderKeys() {
+    const q = $("searchKeys").value.trim().toLowerCase(),
+      selected = new Set(lines("clientKeyIds"));
     const list = $("choices");
     list.replaceChildren();
-    const options = new Map(accountOptions);
+    const options = new Map(keyOptions);
     for (const id of selected) if (!options.has(id)) options.set(id, { id });
     for (const { id, name, enabled } of options.values()) {
       if (![id, name || ""].some((s) => s.toLowerCase().includes(q))) continue;
@@ -434,35 +437,46 @@
       box.value = id;
       box.checked = selected.has(id);
       box.oninput = () => {
-        const ids = new Set(lines("accountIds"));
+        const ids = new Set(lines("clientKeyIds"));
         if (box.checked) ids.add(id);
         else ids.delete(id);
-        $("accountIds").value = [...ids].join("\n");
+        $("clientKeyIds").value = [...ids].join("\n");
       };
       if (name) span.append(node("small", id));
       label.append(box, span);
       list.append(label);
     }
     if (!list.childElementCount && loaded)
-      list.append(node("p", "没有匹配的 OAuth 账号"));
+      list.append(node("p", "没有匹配的客户端 Key"));
   }
-  async function loadAccounts() {
+  async function loadKeys() {
     if (loading) return;
-    const button = $("loadAccounts");
+    const button = $("loadKeys");
     loading = true;
     button.disabled = true;
     button.textContent = "正在加载…";
     try {
-      const data = await post("accounts", { cursor });
-      for (const a of data.accounts) accountOptions.set(a.id, a);
+      const data = await post("keys", { cursor });
+      for (const a of data.keys) {
+        if (!keyOptions.has(a.id))
+          $("simKey").add(
+            new Option(
+              (a.name || "未命名") +
+                " · " +
+                a.id.slice(-8) +
+                (a.enabled ? "" : " · 已停用"),
+              a.id,
+            ),
+          );
+        keyOptions.set(a.id, a);
+      }
       cursor = data.nextCursor;
       loaded = true;
-      renderAccounts();
+      renderKeys();
       button.textContent = "加载更多";
       button.hidden = !cursor;
     } catch {
-      button.textContent = "加载失败，点击重试或手动填写 ID";
-      $("manual").open = true;
+      button.textContent = "加载失败，点击重试";
     } finally {
       loading = false;
       button.disabled = false;
@@ -557,19 +571,18 @@
         .split(".")
         .map((x, i) => BigInt(x) - BigInt(b.split(".")[i]))
         .find((n) => n !== 0n);
-    const ids = lines("accountIds"),
-      scoped = $("accountScope").value !== "all";
+    const ids = lines("clientKeyIds"),
+      scoped = $("keyScope").value !== "all";
     $("selection").hidden = !scoped;
-    $("selectedCount").textContent =
-      "已选 " + new Set(ids).size + " 个账号 · 手动编辑 ID";
+    $("selectedCount").textContent = "已选 " + new Set(ids).size + " 个";
     const scopeError =
       scoped && !ids.length
-        ? "请选择账号或手动填写 ID"
-        : ids.length > 256 || ids.some((id) => !/^[a-z0-9_-]{1,128}$/i.test(id))
-          ? "请检查账号 ID，最多 256 个"
+        ? "请选择至少一个客户端 Key"
+        : ids.length > 256 || ids.some((id) => !/^key_[a-f0-9]{32}$/i.test(id))
+          ? "请选择有效的客户端 Key，最多 256 个"
           : "";
     $("scopeError").textContent = scopeError;
-    if (scopeError) extra.push(["accounts", "accountIds"]);
+    if (scopeError) extra.push(["keys", "searchKeys"]);
     const custom = lines("fingerprintRules");
     const broken = custom.findIndex((rule) => {
       const parts = rule.toLowerCase().split(":");
@@ -657,7 +670,7 @@
         const [panel, key] = extra[0];
         showPanel(panel);
         if (panel === "lists") $("paired").open = true;
-        if (key === "accountIds") $("manual").open = true;
+
         if (key === "fingerprintRules") $("customFp").open = true;
         $(key).focus();
         return;
@@ -699,8 +712,8 @@
     $("paired").open = !!(v.allowPairs.length + v.denyPairs.length);
     for (const k of listKeys) $(k).value = v[k].join("\n");
     for (const [k] of groups) $(k).value = v[k].join("\n");
-    $("searchAccounts").value = "";
-    renderAccounts();
+    $("searchKeys").value = "";
+    renderKeys();
     $("staticRules").open = !!(
       v.staticAllow.length + v.blockedUaPrefixes.length
     );
@@ -1026,7 +1039,12 @@
         node("code", r.userAgent || "未提供 User-Agent"),
         node(
           "p",
-          [r.endpoint, r.originator, r.clientKeyId, r.accountId]
+          [
+            r.endpoint,
+            r.originator,
+            r.clientKeyId && "Key " + r.clientKeyId,
+            r.accountId && "上游 " + r.accountId,
+          ]
             .filter(Boolean)
             .join(" · "),
         ),
@@ -1170,8 +1188,8 @@
     $("mode").className = m === "enforce" ? "warn" : "";
     $("scope").textContent =
       "OpenAI OAuth · " +
-      scopeNames[c.accountScope] +
-      (c.accountScope === "all" ? "" : " " + c.accountIds.length + " 个") +
+      scopeNames[c.keyScope] +
+      (c.keyScope === "all" ? "" : "（" + c.clientKeyIds.length + " 个）") +
       " · " +
       modes[m][1];
     $("summary").replaceChildren();
@@ -1194,6 +1212,7 @@
       h.missingContextCount ||
       h.auditWriteFailures ||
       h.logDroppedCount ||
+      h.unresolvedKeyCount ||
       h.unknownAccountCount ||
       !i?.healthy ||
       i?.paused;
@@ -1222,7 +1241,8 @@
         "账号查询成功 / 失败",
         (h.accountLookupOk || 0) + " / " + (h.accountLookupFail || 0),
       ],
-      ["未知账号", h.unknownAccountCount],
+      ["无法确认客户端 Key", h.unresolvedKeyCount || 0],
+      ["未知上游账号", h.unknownAccountCount],
       ["缺少请求头", h.missingContextCount],
       ["混合池过滤", h.filteredSchedules],
       ["审计写入失败", h.auditWriteFailures],
@@ -1304,12 +1324,15 @@
     advanced.forEach((item) => addSwitch("checks", item));
     for (const b of all("[data-panel]"))
       b.onclick = () => showPanel(b.dataset.panel);
-    $("loadAccounts").onclick = loadAccounts;
-    $("searchAccounts").oninput = renderAccounts;
-    $("accountScope").oninput = () => {
-      if ($("accountScope").value !== "all" && !loaded) loadAccounts();
+    $("loadKeys").onclick = loadKeys;
+    $("toolsSim").ontoggle = () => {
+      if ($("toolsSim").open && !loaded) loadKeys();
     };
-    $("accountIds").oninput = renderAccounts;
+    $("searchKeys").oninput = renderKeys;
+    $("keyScope").oninput = () => {
+      if ($("keyScope").value !== "all" && !loaded) loadKeys();
+    };
+
     $("edit").onclick = () => edit();
     for (const [k] of clients) {
       const tag = node("small", null, "switchState");
@@ -1352,7 +1375,7 @@
     $("merge").onclick = merge;
     $("editor").oninput = (e) => {
       if (
-        e.target.id === "searchAccounts" ||
+        e.target.id === "searchKeys" ||
         $("draftSim").contains(e.target) ||
         $("conflict").contains(e.target)
       )
@@ -1432,17 +1455,6 @@
             notify("统计与命中记录已重置");
           }),
       );
-    $("downgrade").onclick = () =>
-      confirmAction(
-        "准备回退到 v0.4.0？",
-        "请先在高级设置恢复继承策略。此操作会清除新版分类和时段统计，累计审计和命中明细保留。随后立即停用实例并回退。",
-        "移除新版统计",
-        () =>
-          action(async () => {
-            await post("insights/downgrade", { confirm: true });
-            await refresh();
-          }),
-      );
     PRESETS.exec = {
       ...PRESETS.cli,
       ua: "codex_exec/0.179.0",
@@ -1476,7 +1488,7 @@
         for (const key of Object.keys(PRESETS.cli)) body[key] = $(key).value;
         for (const k of ["codexHeader", "sessionHeader", "threadHeader"])
           body[k] = $(k).checked;
-        body.accountId = $("simAccount").value.trim();
+        body.clientKeyId = $("simKey").value.trim();
         body.customHeaders = $("simHeaders")
           .value.split(",")
           .map((s) => s.trim())

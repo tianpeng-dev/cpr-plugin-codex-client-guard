@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::config::{DynamicRules, GuardConfig};
 
-const POLICY_NAMESPACE: &str = "policy5";
+const POLICY_NAMESPACE: &str = "policy51";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +54,29 @@ async fn read_policy(
 // Legacy documents remain read-only. Each policy namespace has its own version.
 pub async fn inherited(host: &HostClient) -> Result<(Option<GuardConfig>, DynamicRules), String> {
     let failure = |err: PluginFault| format!("读取继承策略失败，{}", err.message);
+    if let Some(mut record) = state_get(host, "policy5", CURRENT_STATE_KEY)
+        .await
+        .map_err(failure)?
+        .record
+    {
+        // Account IDs cannot identify calling clients. Never broaden an old selective policy.
+        let c = record
+            .value
+            .get_mut("config")
+            .and_then(|v| v.as_object_mut())
+            .ok_or("旧策略格式无效")?;
+        if c.remove("accountScope").as_ref().and_then(|v| v.as_str()) != Some("all") {
+            c.insert("enabled".into(), serde_json::json!(false));
+            c.insert("dryRun".into(), serde_json::json!(true));
+        }
+        c.remove("accountIds");
+        let old: Policy =
+            serde_json::from_value(record.value).map_err(|_| "v0.5.0 策略格式无效")?;
+        return Ok((
+            Some(old.config.validated()?),
+            old.rules.validate_and_dedup()?,
+        ));
+    }
     if let Some(record) = state_get(host, "policy4", CURRENT_STATE_KEY)
         .await
         .map_err(failure)?
@@ -154,6 +177,7 @@ pub struct HealthMetrics {
     pub rules_last_error: Option<String>,
     pub account_lookup_ok: u64,
     pub account_lookup_fail: u64,
+    pub unresolved_key_count: u64,
     pub unknown_account_count: u64,
     pub missing_context_count: u64,
     pub audit_write_failures: u64,
@@ -223,6 +247,7 @@ struct InnerStore {
     next_flush: AtomicU64,
     account_lookup_ok: AtomicU64,
     account_lookup_fail: AtomicU64,
+    unresolved_key_count: AtomicU64,
     unknown_account_count: AtomicU64,
     missing_context_count: AtomicU64,
     audit_write_failures: AtomicU64,
@@ -258,6 +283,11 @@ impl GuardStore {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_unresolved_key(&self) {
+        self.inner
+            .unresolved_key_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
     pub fn record_unknown_account(&self) {
         self.inner
             .unknown_account_count
@@ -483,6 +513,7 @@ impl GuardStore {
             rules_last_error: rules_guard.last_error.clone(),
             account_lookup_ok: self.inner.account_lookup_ok.load(Ordering::Relaxed),
             account_lookup_fail: self.inner.account_lookup_fail.load(Ordering::Relaxed),
+            unresolved_key_count: self.inner.unresolved_key_count.load(Ordering::Relaxed),
             unknown_account_count: self.inner.unknown_account_count.load(Ordering::Relaxed),
             missing_context_count: self.inner.missing_context_count.load(Ordering::Relaxed),
             audit_write_failures: self.inner.audit_write_failures.load(Ordering::Relaxed),
