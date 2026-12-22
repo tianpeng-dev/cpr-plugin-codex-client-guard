@@ -115,7 +115,7 @@ fn config_rejects_broad_or_malformed_rules() {
     .is_err());
 
     assert!(GuardConfig::from_value(&json!({
-        "blockedUaPrefixes": ["curl\r\n"]
+        "blockedUaPrefixes": ["cu\u{0007}rl/"]
     }))
     .is_err());
 
@@ -507,6 +507,9 @@ impl MockHost {
         params: Value,
         payload: Vec<u8>,
     ) -> Frame {
+        // Protocol v7: host-initiated call ids must be odd and strictly increasing.
+        let logical_id = id;
+        let id = logical_id * 2 - 1;
         write_frame(
             &mut self.writer,
             &Frame {
@@ -520,7 +523,7 @@ impl MockHost {
                         generation: 1,
                         incarnation: "inc-1".to_owned(),
                         stage,
-                        timeout_ms: 5_000,
+                        timeout_ms: 1_000,
                         resource_stream: false,
                         resource_scope_id: format!("scope-{id}"),
                         request_id: Some(format!("req-{id}")),
@@ -558,7 +561,28 @@ impl MockHost {
                         self.handle_callback(cb_id, &cb_method, cb_params, frame.payload)
                             .await;
                     }
-                    Message::Result { .. } | Message::Error { .. } => return frame,
+                    Message::Result { result, .. } => {
+                        return Frame {
+                            message: Message::Result {
+                                id: logical_id,
+                                result,
+                            },
+                            payload: frame.payload,
+                        };
+                    }
+                    Message::Error { error, .. } => {
+                        eprintln!(
+                            "plugin call {logical_id} -> error {:?}: {}",
+                            error.code, error.message
+                        );
+                        return Frame {
+                            message: Message::Error {
+                                id: logical_id,
+                                error,
+                            },
+                            payload: frame.payload,
+                        };
+                    }
                     other => panic!("unexpected frame from plugin: {other:?}"),
                 }
             }
