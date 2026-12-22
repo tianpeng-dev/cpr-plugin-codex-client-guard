@@ -44,7 +44,7 @@ jobs:
             -e CARGO_HOME=/cargo -e HOME=/tmp -e TARGET \
             -v "$HOME/.cargo:/cargo" -v "$PWD:/workspace" \
             -w /workspace "$RUST_IMAGE" \
-            bash -lc '
+            bash -c '
               set -euo pipefail
               cargo clippy --all-targets
               cargo test
@@ -73,7 +73,7 @@ jobs:
             -v "$PWD:/workspace" \
             -v "/tmp/cpr-host:/cpr-host" \
             -w /workspace "$RUST_IMAGE" \
-            bash -lc '
+            bash -c '
               set -euo pipefail
               cargo run --manifest-path /cpr-host/backend/Cargo.toml \
                 -p codex-proxy-plugin-cli --locked --release -- package \
