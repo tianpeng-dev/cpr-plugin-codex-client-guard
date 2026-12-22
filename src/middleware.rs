@@ -11,7 +11,7 @@ use gateway_plugin_sdk::{
 use serde_json::json;
 
 use crate::{
-    account_cache::{AccountClassification, AccountKindCache},
+    account_cache::{AccountClassification, AccountClassifier},
     config::{FallbackPolicy, GuardConfig, TARGET_PROVIDER_OPENAI, truncate_utf8},
     detector::{HeaderSignals, evaluate},
     state_store::{AuditAction, AuditEvent, GuardStore, now_ms},
@@ -20,7 +20,7 @@ use crate::{
 pub async fn handle_attempt(
     config: &GuardConfig,
     store: &GuardStore,
-    accounts: &AccountKindCache,
+    accounts: &AccountClassifier,
     call: RequestCall,
 ) -> Result<MiddlewareResponse, PluginFault> {
     // 1. Always bypass when disabled, outside attempt mount, or for read-only catalog/usage queries.
@@ -36,52 +36,40 @@ pub async fn handle_attempt(
         return call.next.run(call.request).await;
     }
 
-    // 3. When oauthOnly is enabled, classify the selected account via `host.auth.get_runtime`
-    //    (binary payload RPC) so OpenAI API Key accounts are never mistakenly restricted.
-    if config.oauth_only {
-        let classification = accounts
-            .classify(
-                &call.host,
-                TARGET_PROVIDER_OPENAI,
-                call.request.head.account_id.as_deref(),
-            )
-            .await;
+    // 3. Classify the selected account via `host.auth.get_runtime` (binary payload RPC).
+    //    Only a CONFIRMED OpenAI OAuth account enters client checks; API Key, other providers
+    //    and unknown classifications always pass so API Key upstreams can never be affected.
+    let classification = accounts
+        .classify(
+            &call.host,
+            TARGET_PROVIDER_OPENAI,
+            call.request.head.account_id.as_deref(),
+        )
+        .await;
 
-        match classification {
-            AccountClassification::OpenAiOAuth => {
-                store.record_account_lookup_ok();
+    match classification {
+        AccountClassification::OpenAiOAuth => {
+            store.record_account_lookup_ok();
+        }
+        AccountClassification::OpenAiApiKey | AccountClassification::Other => {
+            store.record_account_lookup_ok();
+            return call.next.run(call.request).await;
+        }
+        AccountClassification::Unknown => {
+            store.record_account_lookup_fail();
+            store.record_unknown_account();
+            if config.log_rejections {
+                emit_host_log(
+                    &call.host,
+                    store,
+                    "codex_client_guard.account_unknown",
+                    &call,
+                    "account_classification_unknown",
+                    "",
+                )
+                .await;
             }
-            AccountClassification::OpenAiApiKey | AccountClassification::Other => {
-                store.record_account_lookup_ok();
-                return call.next.run(call.request).await;
-            }
-            AccountClassification::Unknown => {
-                store.record_account_lookup_fail();
-                store.record_unknown_account();
-                if config.log_rejections {
-                    emit_host_log(
-                        &call.host,
-                        store,
-                        "codex_client_guard.account_unknown",
-                        &call,
-                        "account_classification_unknown",
-                        "",
-                    )
-                    .await;
-                }
-                match config.unknown_account_policy {
-                    FallbackPolicy::AllowAndWarn => return call.next.run(call.request).await,
-                    FallbackPolicy::Block => {
-                        if config.dry_run {
-                            return call.next.run(call.request).await;
-                        }
-                        return Err(PluginFault::new(
-                            ErrorCode::Rejected,
-                            "Codex client guard: account type unavailable",
-                        ));
-                    }
-                }
-            }
+            return call.next.run(call.request).await;
         }
     }
 
@@ -130,7 +118,7 @@ pub async fn handle_attempt(
     );
 
     if result.allowed {
-        store.record_allowed_fast();
+        store.record_allowed(&call.host).await;
         return call.next.run(call.request).await;
     }
 
@@ -171,7 +159,7 @@ pub async fn handle_attempt(
         originator: result.sanitized_originator,
     };
 
-    store.record_flagged(&call.host, event, config.dry_run).await;
+    store.record_flagged(&call.host, event).await;
 
     if config.log_rejections {
         emit_host_log(
@@ -248,17 +236,18 @@ async fn emit_host_log(
         fields,
     };
     if let Ok(params) = serde_json::to_value(&req) {
-        match host.call(LOG, params, Vec::new()).await {
-            Ok(reply) => {
-                if let Ok(res) = serde_json::from_value::<LogResult>(reply.result)
-                    && !res.recorded
-                {
-                    store.record_log_dropped();
-                }
-            }
-            Err(_) => {
-                store.record_log_dropped();
-            }
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(20),
+            host.call(LOG, params, Vec::new()),
+        )
+        .await;
+        let recorded = result
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|reply| serde_json::from_value::<LogResult>(reply.result).ok())
+            .is_some_and(|log| log.recorded);
+        if !recorded {
+            store.record_log_dropped();
         }
     }
 }

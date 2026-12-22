@@ -52,22 +52,6 @@
         "description": "开启后仅记录命中的非 Codex 请求到审计日志，不会拒绝请求；首次上线建议先开启观察",
         "default": false
       },
-      "oauthOnly": {
-        "type": "boolean",
-        "title": "仅限制 OpenAI OAuth 订阅账号",
-        "description": "开启后仅对 OpenAI Provider 下认证类型为 oauth 的账号生效，放行普通 OpenAI API Key 上游（其他 Provider 如 Antigravity / xAI 始终放行）",
-        "default": true
-      },
-      "unknownAccountPolicy": {
-        "type": "string",
-        "title": "账号类型无法确认时的策略",
-        "description": "当宿主账号运行投影查询失败或账号异常时的处理：allow_and_warn 告警并放行（防误伤非 OAuth 账号），block 严格拒绝",
-        "enum": [
-          "allow_and_warn",
-          "block"
-        ],
-        "default": "allow_and_warn"
-      },
       "missingContextPolicy": {
         "type": "string",
         "title": "缺少原始入口头快照时的策略",
@@ -155,6 +139,51 @@
         "title": "写入宿主审计日志",
         "description": "通过宿主 host.log 记录被拦截或影子命中的请求摘要（不含密钥与正文）",
         "default": true
+      },
+      "targetProviders": {
+        "type": "array",
+        "title": "受保护渠道（Provider）（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
+        "description": "仅对命中这些 Provider 的上游尝试执行检查，默认仅限制 openai",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        }
+      },
+      "allowCatalogQueries": {
+        "type": "boolean",
+        "title": "放行只读模型目录查询（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
+        "description": "放行 operation=query 的只读目录探测，不影响客户端刷新模型列表"
+      },
+      "rejectStatus": {
+        "type": "integer",
+        "title": "拒绝响应状态码（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
+        "description": "拦截非 Codex 客户端时返回的 HTTP 状态码（403 或 400）",
+        "enum": [
+          403,
+          400
+        ]
+      },
+      "rejectMessage": {
+        "type": "string",
+        "title": "自定义拦截提示语（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
+        "description": "拒绝请求时返回给客户端的错误提示文案",
+        "minLength": 1,
+        "maxLength": 512
+      },
+      "oauthOnly": {
+        "type": "boolean",
+        "title": "仅限制 OAuth 账号（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
+        "description": "v0.1.1 起始终仅限制已确认的 OpenAI OAuth 账号，API Key 与其他 Provider 永远放行"
+      },
+      "unknownAccountPolicy": {
+        "type": "string",
+        "enum": [
+          "allow_and_warn",
+          "block"
+        ],
+        "title": "账号类型未知策略（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
+        "description": "v0.1.1 起账号类型无法确认时始终告警放行，避免误伤 API Key 上游"
       }
     },
     "additionalProperties": false
@@ -323,6 +352,144 @@
       "maximumRecords": 2,
       "maximumBytes": 65536,
       "maximumValueBytes": 65536,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "guard",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "audit",
+              "rules"
+            ]
+          },
+          "totalChecked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalAllowed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalBlocked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalDryRun": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "recent": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "required": [
+                "timestampMs",
+                "action",
+                "reason",
+                "clientKeyId",
+                "endpoint",
+                "transport",
+                "userAgent"
+              ],
+              "properties": {
+                "timestampMs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "action": {
+                  "enum": [
+                    "blocked",
+                    "dry_run"
+                  ]
+                },
+                "reason": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "category": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "clientKeyId": {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                "provider": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 64
+                },
+                "accountId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                },
+                "model": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                },
+                "endpoint": {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                "transport": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "userAgent": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "originator": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "extraAllowedUaPrefixes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "extraBlockedUaPrefixes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 4,
+      "maximumBytes": 262144,
+      "maximumValueBytes": 262144,
       "migratesFrom": []
     }
   ]

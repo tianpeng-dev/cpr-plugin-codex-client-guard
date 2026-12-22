@@ -42,3 +42,79 @@ assert.equal(s("abc"), "");
 assert.equal(s(""), "");
 
 console.log("web checks passed");
+
+// Run the real event handlers against a small bridge v2 model.
+function element() {
+  return {
+    dataset: {}, value: "", textContent: "", children: [],
+    addEventListener(name, listener) { this[name] = listener; },
+    appendChild(child) { this.children.push(child); },
+    replaceChildren() { this.children = []; },
+    focus() {},
+  };
+}
+const nodes = new Map();
+const byId = (id) => {
+  assert.ok(html.includes('id="' + id + '"'), id);
+  if (!nodes.has(id)) nodes.set(id, element());
+  return nodes.get(id);
+};
+const document = Object.assign(element(), {
+  getElementById: byId, documentElement: element(), createElement: element, querySelectorAll: () => [],
+});
+let version = 1;
+let release;
+const submissions = [];
+const reply = (body, status = 200) => ({ status, body: new TextEncoder().encode(JSON.stringify(body)) });
+const window = Object.assign(element(), { codexProxyPlugin: {
+  version: 2, theme: "light",
+  async request({path, body}) {
+    if (path === "api/audit/clear") return reply({audit: {}});
+    if (path === "api/rules") {
+      const input = JSON.parse(body);
+      submissions.push(input);
+      if (input.expectedVersion !== version) return reply({error: {message: "conflict"}}, 409);
+      await new Promise(resolve => { release = resolve; });
+      return reply({rulesVersion: ++version, rules: input});
+    }
+    return reply({rulesVersion: version, rules: {extraAllowedUaPrefixes: ["server" + version + "/"]}});
+  },
+}});
+vm.runInNewContext(src, {window, document, TextDecoder});
+document.DOMContentLoaded();
+const tick = () => new Promise(resolve => setImmediate(resolve));
+await tick();
+window["codex-proxy-themechange"]({detail:{theme:"dark"}});
+assert.equal(document.documentElement.dataset.theme, "dark");
+assert.ok(byId("policy-tags").children.some(tag => tag.textContent.includes("仅限 OpenAI OAuth")));
+const input = byId("rules-allow");
+function edit(value) { input.value = value; input.input(); }
+const submit = () => byId("rules-form").submit({preventDefault() {}});
+edit("draft/");
+version = 2;
+byId("btn-refresh").click();
+await tick();
+await byId("btn-clear-audit").click();
+await byId("btn-reload-rules").click();
+assert.equal(input.value, "draft/");
+await submit();
+assert.equal(submissions[0].expectedVersion, 1);
+assert.equal(input.value, "draft/");
+assert.match(byId("rules-hint").textContent, /冲突/);
+byId("btn-discard-rules").click();
+assert.equal(input.value, "server2/");
+edit("saved/");
+const pending = submit();
+edit("next/");
+assert.equal(byId("btn-save-rules").disabled, true);
+await submit();
+assert.equal(submissions.length, 2);
+release();
+await pending;
+assert.equal(input.value, "next/");
+const next = submit();
+assert.equal(submissions[2].expectedVersion, 3);
+release();
+await next;
+assert.equal(input.value, "next/");
+console.log("bridge, conflict and in-flight draft checks passed");

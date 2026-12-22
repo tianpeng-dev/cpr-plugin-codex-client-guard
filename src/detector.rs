@@ -137,10 +137,10 @@ fn extract_single_header<'a>(
         }
         let value = std::str::from_utf8(&header.value)
             .map_err(|_| HeaderExtractionError::InvalidEncoding)?;
-        let trimmed = value.trim();
-        if trimmed.bytes().any(|b| b.is_ascii_control()) {
+        if value.bytes().any(|b| b.is_ascii_control()) {
             return Err(HeaderExtractionError::InvalidEncoding);
         }
+        let trimmed = value.trim();
         if let Some(prev) = found {
             if !prev.eq_ignore_ascii_case(trimmed) {
                 return Err(HeaderExtractionError::DuplicateConflicting);
@@ -244,24 +244,6 @@ pub fn evaluate(
         );
     }
 
-    // 3. Custom UA prefix allowlist (static config + management page dynamic rules).
-    if let Some(ua) = signals.user_agent {
-        let ua_trimmed = ua.trim();
-        if matches_any_prefix(ua_trimmed, &config.extra_allowed_ua_prefixes)
-            || matches_any_prefix(ua_trimmed, &dynamic_rules.extra_allowed_ua_prefixes)
-        {
-            return InspectionResult {
-                allowed: true,
-                category: ClientCategory::CustomAllowlist,
-                client_name: Some("custom_allowlist".to_owned()),
-                version: None,
-                reason: "allowed_custom_ua",
-                sanitized_user_agent: sanitized_ua,
-                sanitized_originator,
-            };
-        }
-    }
-
     // 4. Identify official Codex client aligned with CPR v3.68.0-rc.4 `auth.rs`,
     //    checking cross-signal identity consistency.
     let client = match detect_codex_client(signals) {
@@ -277,6 +259,24 @@ pub fn evaluate(
             );
         }
         DetectionOutcome::Unknown => {
+            // 3. Custom UA prefix allowlist (static config + management page dynamic rules).
+            if let Some(ua) = signals.user_agent {
+                let ua_trimmed = ua.trim();
+                if matches_any_prefix(ua_trimmed, &config.extra_allowed_ua_prefixes)
+                    || matches_any_prefix(ua_trimmed, &dynamic_rules.extra_allowed_ua_prefixes)
+                {
+                    return InspectionResult {
+                        allowed: true,
+                        category: ClientCategory::CustomAllowlist,
+                        client_name: Some("custom_allowlist".to_owned()),
+                        version: None,
+                        reason: "allowed_custom_ua",
+                        sanitized_user_agent: sanitized_ua,
+                        sanitized_originator,
+                    };
+                }
+            }
+
             return InspectionResult::reject(
                 ClientCategory::Unknown,
                 None,
@@ -364,35 +364,62 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> DetectionOutcome {
         return DetectionOutcome::Conflicting;
     }
     let hint_cat = orig_cat.or(xclient_cat);
-    let hint_raw = originator.or(x_client);
+    let hint_raw = if orig_cat.is_some() {
+        originator
+    } else {
+        x_client
+    };
 
     // Check if UA independently identifies a non-Desktop core product (CLI / IDE / SDK).
-    let ua_core = ua.and_then(detect_core_product_from_ua);
-    let ua_has_desktop = ua.is_some_and(|u| contains_ascii_case_insensitive(u, "Codex Desktop"));
+    let Ok(ua_core) = ua.map_or(Ok(None), detect_core_product_from_ua) else {
+        return DetectionOutcome::Conflicting;
+    };
+    let ua_has_desktop = ua.is_some_and(|u| {
+        u.eq_ignore_ascii_case("Codex Desktop")
+            || u.split_once('/')
+                .is_some_and(|(name, _)| name.eq_ignore_ascii_case("Codex Desktop"))
+            || contains_ascii_case_insensitive(u, "(Codex Desktop;")
+    });
 
     // Desktop family check (mirrors CPR `gateway-api/src/data_plane/auth.rs:208-246`).
     let is_desktop_family = matches!(hint_cat, Some(ClientCategory::Desktop)) || ua_has_desktop;
     if is_desktop_family {
+        let trailing = ua.and_then(user_agent_trailing_client);
+        let trailing_is_tui =
+            trailing.is_some_and(|(client, _)| client.eq_ignore_ascii_case("codex-tui"));
+        let trailing_is_remote =
+            trailing.is_some_and(|(client, _)| is_chatgpt_remote_client(client));
+        let desktop_app_ver = ua.and_then(desktop_version_from_user_agent);
+
+        if desktop_app_ver.is_some() && (trailing_is_tui || trailing_is_remote) {
+            return DetectionOutcome::Conflicting;
+        }
+        if trailing_is_tui && matches!(hint_cat, Some(ClientCategory::Remote)) {
+            return DetectionOutcome::Conflicting;
+        }
+
         // Conflict check: e.g. `originator: Codex Desktop` paired with `User-Agent: codex_sdk_ts/0.2.1`
         // (without Codex Desktop in UA, i.e. not TUI-over-Desktop App Server).
-        if !ua_has_desktop
+        if !ua_has_desktop && ua_core.is_some() {
+            return DetectionOutcome::Conflicting;
+        }
+
+        // Conflict check: a Desktop UA may only embed another official product token in the
+        // shared App Server form `(codex-tui; <ver>)`; any SDK / IDE / other CLI token is forged.
+        if ua_has_desktop
             && let Some((core_cat, _, _)) = &ua_core
-            && *core_cat != ClientCategory::Desktop
+            && !(trailing_is_tui && *core_cat == ClientCategory::Cli)
         {
             return DetectionOutcome::Conflicting;
         }
 
-        // Conflict check: UA says Codex Desktop, but originator explicitly claims SDK or IDE.
-        if let Some(hc) = hint_cat
-            && !matches!(
-                hc,
-                ClientCategory::Desktop | ClientCategory::Remote | ClientCategory::Cli
-            )
-        {
-            return DetectionOutcome::Conflicting;
+        // Conflict check: explicit hints must agree with the Desktop-family shape.
+        match hint_cat {
+            None | Some(ClientCategory::Desktop) => {}
+            Some(ClientCategory::Cli) if trailing_is_tui => {}
+            Some(ClientCategory::Remote) if trailing_is_remote || desktop_app_ver.is_none() => {}
+            Some(_) => return DetectionOutcome::Conflicting,
         }
-
-        let desktop_app_ver = ua.and_then(desktop_version_from_user_agent);
         if desktop_app_ver.is_none()
             && let Some(ua_str) = ua
             && let Some((trailing_client, trailing_ver)) = user_agent_trailing_client(ua_str)
@@ -408,6 +435,10 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> DetectionOutcome {
                     name: "codex-tui".to_owned(),
                     version: parse_semver(core_ver),
                 });
+            }
+
+            if trailing_is_tui {
+                return DetectionOutcome::Conflicting;
             }
 
             // 2. Official ChatGPT Remote client over Desktop App Server:
@@ -462,18 +493,10 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> DetectionOutcome {
 
     // Core client detection via UA & hint, ensuring no cross-category conflict.
     match (ua_core, hint_cat) {
-        (Some((ua_cat, ua_name, ua_ver)), Some(hc)) => {
-            if ua_cat != hc {
+        (Some((ua_cat, ua_name, ua_ver)), hint) => {
+            if hint.is_some_and(|h| ua_cat != h) {
                 return DetectionOutcome::Conflicting;
             }
-            let version = ua_ver.or_else(|| version_header.and_then(parse_semver));
-            DetectionOutcome::Identified(DetectedClient {
-                category: ua_cat,
-                name: ua_name.to_owned(),
-                version,
-            })
-        }
-        (Some((ua_cat, ua_name, ua_ver)), None) => {
             let version = ua_ver.or_else(|| version_header.and_then(parse_semver));
             DetectionOutcome::Identified(DetectedClient {
                 category: ua_cat,
@@ -495,11 +518,13 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> DetectionOutcome {
     }
 }
 
-fn detect_core_product_from_ua(ua: &str) -> Option<(ClientCategory, &'static str, Option<String>)> {
-    let mut matched: Option<(ClientCategory, &'static str, Option<String>)> = None;
-    for token in ua.split(|c: char| {
-        c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';' | ',' | '[' | ']')
-    }) {
+type CoreProduct = (ClientCategory, &'static str, Option<String>);
+
+fn detect_core_product_from_ua(ua: &str) -> Result<Option<CoreProduct>, ()> {
+    let mut matched: Option<CoreProduct> = None;
+    for token in ua
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')' | ';' | ',' | '[' | ']'))
+    {
         if token.is_empty() {
             continue;
         }
@@ -509,20 +534,16 @@ fn detect_core_product_from_ua(ua: &str) -> Option<(ClientCategory, &'static str
         };
         if let Some((category, canonical)) = classify_product_name(product_name) {
             let ver = raw_ver.and_then(parse_semver);
-            // If an SDK token appears alongside another product, prefer surfacing the stricter
-            // category so disabled SDK clients cannot hide behind a CLI token.
             match &matched {
                 None => matched = Some((category, canonical, ver)),
-                Some((prev_cat, _, _))
-                    if *prev_cat != category && category == ClientCategory::Sdk =>
-                {
-                    matched = Some((category, canonical, ver));
-                }
+                // Multiple official products of different categories in one UA can only be
+                // a forged or concatenated identity; never let one hide behind another.
+                Some((prev_cat, _, _)) if *prev_cat != category => return Err(()),
                 _ => {}
             }
         }
     }
-    matched
+    Ok(matched)
 }
 
 fn classify_hint_category(value: &str) -> Option<ClientCategory> {

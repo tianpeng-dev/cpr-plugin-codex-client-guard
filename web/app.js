@@ -107,6 +107,9 @@
   let rulesVersion = null;
   let rulesLoadState = "uninitialized";
   let rulesLoaded = false;
+  let draftBaseVersion = null;
+  let editRevision = 0;
+  let saving = false;
   let rulesDirty = false;
   let overviewSeq = 0;
 
@@ -189,7 +192,10 @@
     const meta = document.getElementById("rules-meta");
     const hint = document.getElementById("rules-hint");
 
-    const canSave = rulesLoaded && rulesLoadState !== "failed";
+    const canSave = !saving && rulesLoaded && rulesLoadState === "ready" && rulesDirty;
+    discardBtn.disabled = saving;
+    document.getElementById("btn-reload-rules").disabled = saving;
+    document.getElementById("btn-refresh").disabled = saving;
     saveBtn.disabled = !canSave;
     discardBtn.hidden = !rulesDirty;
 
@@ -207,7 +213,8 @@
       verLabel +
       " ｜ 状态：" +
       stateLabel +
-      (rulesDirty ? " ｜ 有未保存草稿" : "");
+      (rulesDirty ? " ｜ 有未保存草稿" : "") +
+      (rulesDirty && draftBaseVersion !== rulesVersion ? " ｜ 服务端已有更新，请先备份草稿，再恢复最新版本合并" : "");
     if (!rulesDirty && hint.textContent === "有未保存更改") {
       hint.textContent = "";
     }
@@ -224,6 +231,7 @@
     document.getElementById("rules-block").value = (
       serverRules.extraBlockedUaPrefixes || []
     ).join("\n");
+    draftBaseVersion = rulesVersion;
     rulesDirty = false;
     updateRulesControls();
   }
@@ -311,6 +319,14 @@
     renderAuditTable(a.recent || []);
   }
 
+  function acceptRules(data, force) {
+    serverRules = data.rules || { extraAllowedUaPrefixes: [], extraBlockedUaPrefixes: [] };
+    rulesVersion = data.rulesVersion ?? null;
+    rulesLoadState = data.rulesLoadState || "ready";
+    rulesLoaded = true;
+    syncRulesEditorFromServer(force);
+  }
+
   function renderOverview(data, options) {
     const opts = options || {};
     const cfg = data.config || {};
@@ -330,7 +346,7 @@
     const policyTags = document.getElementById("policy-tags");
     policyTags.replaceChildren();
     policyTags.appendChild(makeTag("受保护渠道: openai（固定）"));
-    policyTags.appendChild(makeTag(cfg.oauthOnly ? "仅限 OAuth 订阅号" : "OpenAI 全部账号"));
+    policyTags.appendChild(makeTag("仅限 OpenAI OAuth 账号"));
     policyTags.appendChild(makeTag("Desktop: " + (cfg.allowDesktop ? "放行" : "禁止")));
     policyTags.appendChild(makeTag("CLI/TUI: " + (cfg.allowCli ? "放行" : "禁止")));
     policyTags.appendChild(makeTag("IDE(VSCode): " + (cfg.allowIde ? "放行" : "禁止")));
@@ -340,17 +356,10 @@
     policyTags.appendChild(
       makeTag("/v1/chat/completions: " + (cfg.blockChatCompletions ? "禁止" : "按客户端判断"))
     );
-    policyTags.appendChild(makeTag("未知账号策略: " + (cfg.unknownAccountPolicy || "allow_and_warn")));
+    policyTags.appendChild(makeTag("未知账号：告警并放行"));
     policyTags.appendChild(makeTag("拒绝动作: 宿主原生 HTTP 403 policy_denied"));
 
-    serverRules = data.rules || {
-      extraAllowedUaPrefixes: [],
-      extraBlockedUaPrefixes: [],
-    };
-    rulesVersion = data.rulesVersion === undefined ? null : data.rulesVersion;
-    rulesLoadState = data.rulesLoadState || "ready";
-    rulesLoaded = true;
-    syncRulesEditorFromServer(Boolean(opts.forceSyncRules));
+    acceptRules(data, false);
 
     renderAudit(data.audit);
     renderHealth(data.health);
@@ -417,12 +426,14 @@
       const tdOp = document.createElement("td");
       const suggested = suggestSafePrefix(item.userAgent);
       if (suggested) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn-inline";
-        btn.textContent = "填入白名单";
-        btn.addEventListener("click", () => stageAllowPrefix(suggested));
-        tdOp.appendChild(btn);
+        for (const [field, label] of [["rules-allow", "白名单"], ["rules-block", "黑名单"]]) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn-inline";
+          btn.textContent = "填入" + label;
+          btn.addEventListener("click", () => stagePrefix(suggested, field, label));
+          tdOp.appendChild(btn);
+        }
       } else {
         tdOp.textContent = "—";
       }
@@ -464,19 +475,20 @@
       .filter((s) => s.length > 0);
   }
 
-  function stageAllowPrefix(prefix) {
-    const textarea = document.getElementById("rules-allow");
+  function stagePrefix(prefix, field, label) {
+    const textarea = document.getElementById(field);
     const lines = parseLines(textarea.value);
     if (lines.some((x) => x.toLowerCase() === prefix.toLowerCase())) {
-      showBanner("success", "该前缀已在白名单草稿中：" + prefix);
+      showBanner("success", "该前缀已在" + label + "草稿中：" + prefix);
       return;
     }
     lines.push(prefix);
     textarea.value = lines.join("\n");
+    editRevision++;
     rulesDirty = true;
     updateRulesControls();
     document.getElementById("rules-hint").textContent = "有未保存更改";
-    showBanner("warn", "已将「" + prefix + "」填入白名单草稿，请核对后点击「保存动态规则」生效");
+    showBanner("warn", "已将「" + prefix + "」填入" + label + "草稿，请核对后点击「保存动态规则」生效");
     textarea.focus();
   }
 
@@ -533,10 +545,11 @@
 
   function bindEvents() {
     document.getElementById("btn-refresh").addEventListener("click", () => {
-      loadOverview({ preserveBanner: false, forceSyncRules: false });
+      loadOverview({ preserveBanner: false });
     });
 
     const markDirty = () => {
+      editRevision++;
       rulesDirty = true;
       document.getElementById("rules-hint").textContent = "有未保存更改";
       updateRulesControls();
@@ -551,15 +564,10 @@
 
     document.getElementById("btn-reload-rules").addEventListener("click", async () => {
       try {
+        const seq = ++overviewSeq;
         const res = await apiRequest("POST", "api/rules/reload", {});
-        serverRules = res.rules || {
-          extraAllowedUaPrefixes: [],
-          extraBlockedUaPrefixes: [],
-        };
-        rulesVersion = res.rulesVersion === undefined ? null : res.rulesVersion;
-        rulesLoadState = res.rulesLoadState || "ready";
-        rulesLoaded = true;
-        syncRulesEditorFromServer(true);
+        if (seq !== overviewSeq) return;
+        acceptRules(res, false);
         if (res.rulesLastError) {
           showBanner("warn", "重载完成但状态异常：" + res.rulesLastError);
         } else {
@@ -608,24 +616,28 @@
       e.preventDefault();
       const btn = document.getElementById("btn-save-rules");
       const hint = document.getElementById("rules-hint");
-      btn.disabled = true;
+      if (saving || btn.disabled) return;
+      saving = true;
+      ++overviewSeq;
+      const submittedRevision = editRevision;
+      updateRulesControls();
       hint.textContent = "保存中…";
       try {
         const res = await apiRequest("POST", "api/rules", {
-          expectedVersion: rulesVersion,
+          expectedVersion: draftBaseVersion,
           extraAllowedUaPrefixes: parseLines(document.getElementById("rules-allow").value),
           extraBlockedUaPrefixes: parseLines(document.getElementById("rules-block").value),
         });
-        serverRules = res.rules;
-        rulesVersion = res.rulesVersion === undefined ? null : res.rulesVersion;
-        rulesLoadState = res.rulesLoadState || "ready";
-        syncRulesEditorFromServer(true);
-        hint.textContent = "已保存（v" + rulesVersion + "）";
-        showBanner("success", "动态白黑名单已保存并实时生效");
+        const edited = submittedRevision !== editRevision;
+        acceptRules(res, !edited);
+        draftBaseVersion = rulesVersion;
+        hint.textContent = edited ? "有未保存更改" : "已保存（v" + rulesVersion + "）";
+        showBanner("success", edited ? "提交时的规则已保存，后续编辑仍在草稿中" : "动态白黑名单已保存并实时生效");
       } catch (err) {
         hint.textContent = err.status === 409 ? "版本冲突，草稿已保留" : "";
         showBanner("error", err.message || String(err));
       } finally {
+        saving = false;
         updateRulesControls();
       }
     });
@@ -662,6 +674,6 @@
       return;
     }
     bindEvents();
-    loadOverview({ forceSyncRules: true });
+    loadOverview();
   });
 })();

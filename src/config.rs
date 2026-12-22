@@ -7,14 +7,7 @@ pub const MIN_ALLOW_PREFIX_LENGTH: usize = 4;
 pub const MIN_BLOCK_PREFIX_LENGTH: usize = 2;
 
 const DISALLOWED_BROAD_ALLOW_PREFIXES: &[&str] = &[
-    "codex",
-    "codex ",
-    "mozilla",
-    "mozilla/",
-    "http",
-    "curl",
-    "python",
-    "openai",
+    "codex", "codex ", "mozilla", "mozilla/", "http", "curl", "python", "openai",
 ];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,8 +23,6 @@ pub enum FallbackPolicy {
 pub struct GuardConfig {
     pub enabled: bool,
     pub dry_run: bool,
-    pub oauth_only: bool,
-    pub unknown_account_policy: FallbackPolicy,
     pub missing_context_policy: FallbackPolicy,
     pub allow_desktop: bool,
     pub allow_cli: bool,
@@ -44,6 +35,19 @@ pub struct GuardConfig {
     pub extra_allowed_ua_prefixes: Vec<String>,
     pub blocked_ua_prefixes: Vec<String>,
     pub log_rejections: bool,
+    // ---- Legacy v0.1.0 keys: accepted for upgrade compatibility, ignored at runtime. ----
+    #[serde(rename = "targetProviders", skip_serializing)]
+    pub legacy_target_providers: Option<serde_json::Value>,
+    #[serde(rename = "allowCatalogQueries", skip_serializing)]
+    pub legacy_allow_catalog_queries: Option<serde_json::Value>,
+    #[serde(rename = "rejectStatus", skip_serializing)]
+    pub legacy_reject_status: Option<serde_json::Value>,
+    #[serde(rename = "rejectMessage", skip_serializing)]
+    pub legacy_reject_message: Option<serde_json::Value>,
+    #[serde(rename = "oauthOnly", skip_serializing)]
+    pub legacy_oauth_only: Option<serde_json::Value>,
+    #[serde(rename = "unknownAccountPolicy", skip_serializing)]
+    pub legacy_unknown_account_policy: Option<serde_json::Value>,
 }
 
 impl Default for GuardConfig {
@@ -51,8 +55,6 @@ impl Default for GuardConfig {
         Self {
             enabled: true,
             dry_run: false,
-            oauth_only: true,
-            unknown_account_policy: FallbackPolicy::AllowAndWarn,
             missing_context_policy: FallbackPolicy::AllowAndWarn,
             allow_desktop: true,
             allow_cli: true,
@@ -65,6 +67,12 @@ impl Default for GuardConfig {
             extra_allowed_ua_prefixes: Vec::new(),
             blocked_ua_prefixes: Vec::new(),
             log_rejections: true,
+            legacy_target_providers: None,
+            legacy_allow_catalog_queries: None,
+            legacy_reject_status: None,
+            legacy_reject_message: None,
+            legacy_oauth_only: None,
+            legacy_unknown_account_policy: None,
         }
     }
 }
@@ -124,12 +132,13 @@ fn validate_prefix_list(
     }
     let mut out: Vec<String> = Vec::with_capacity(items.len());
     for raw in items {
+        // Check the raw value first so trailing CR/LF or other control bytes are never trimmed away.
+        if raw.chars().any(char::is_control) {
+            return Err("规则前缀不能包含控制字符".to_owned());
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("规则前缀不能为空白".to_owned());
-        }
-        if trimmed.chars().any(char::is_control) {
-            return Err("规则前缀不能包含控制字符".to_owned());
         }
         if trimmed.len() < min_len {
             return Err(format!(

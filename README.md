@@ -28,6 +28,26 @@
 3. 推荐在「插件详情 → 高级设置」中将中间件绑定范围的 **Provider** 勾选为 **`openai`**（可按需再限定 Client Key 或账号分组），使其他 Provider 在宿主路由匹配层就直接跳过插件；
 4. 首次启用建议先在「设置」中开启 **`dryRun`（影子模式）**，在「Codex 客户端护盾」管理页核对真实流量后再切换为强制拦截。
 
+## 从 v0.1.0 升级
+
+- 升级前先检查静态和动态 UA 前缀。白名单至少 4 字节，黑名单至少 2 字节，每条最多 128 字节。请移除控制字符和过宽的白名单（如 `Codex`、`Mozilla/`）。静态规则不合规时宿主可能拒绝启动，动态规则读取失败时管理页会显示告警。首次加载失败时只会执行静态策略。
+- 保留旧的 `guard/rules` 和 `guard/audit`。新记录不存在时从旧版读取，保存后优先采用新记录。白名单用于补充未识别的客户端，不能覆盖身份冲突、已关闭的类别或黑名单。
+- `oauthOnly`、`targetProviders`、`unknownAccountPolicy`、`allowCatalogQueries`、`rejectStatus` 和 `rejectMessage` 仅兼容读取。每次尝试都重新确认账号类型，无法确认时放行并增加告警计数。拒绝正文由宿主生成。
+- 统计按请求批量写入，首次受检后约每 5 秒由后续流量触发，查看概览也会刷新。突然退出可能丢失尚未写入的增量。日志和统计写入有短超时，失败次数可在管理页查看。
+- 在 CPR 3.68.0-rc.4 上，启用 attempt 中间件会限制宿主在流式响应首段失败时的自动重试。部署前请评估该行为并观察实际流式错误率。
+
+## 开发验证
+
+使用仓库指定的 Rust 1.99.1 和 Node.js 22 或更高版本运行以下检查。
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets
+cargo test --locked
+node --check web/app.js
+node scripts/check-web.mjs
+```
+
 ## 许可证
 
 Apache-2.0

@@ -1,19 +1,11 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
-
 use gateway_plugin_sdk::{
     call::host::{AUTH_GET_RUNTIME, AuthGetRequest, AuthRuntimeAccount},
     client::HostClient,
 };
 use serde::Serialize;
-use tokio::sync::RwLock;
 
 use crate::config::TARGET_PROVIDER_OPENAI;
 
-const CACHE_TTL: Duration = Duration::from_secs(15);
-const MAX_CACHE_ENTRIES: usize = 1024;
 const AUTH_KIND_OAUTH: &str = "oauth";
 const AUTH_KIND_API_KEY: &str = "api_key";
 
@@ -26,19 +18,15 @@ pub enum AccountClassification {
     Unknown,
 }
 
-struct CachedAccount {
-    fetched_at: Instant,
-    classification: AccountClassification,
-}
-
-/// Short-TTL per-account cache backed by `host.auth.get_runtime` (binary payload RPC).
-/// Never caches `Unknown` so transient host errors recover immediately.
+/// Stateless account classifier backed by `host.auth.get_runtime` (binary payload RPC).
+///
+/// Intentionally uncached: the RPC is a local IPC round-trip, and caching by account id
+/// would open a window where an account's authentication kind changes (or a stale lookup
+/// overwrites a newer one) without the guard noticing.
 #[derive(Default)]
-pub struct AccountKindCache {
-    entries: RwLock<HashMap<String, CachedAccount>>,
-}
+pub struct AccountClassifier;
 
-impl AccountKindCache {
+impl AccountClassifier {
     pub async fn classify(
         &self,
         host: &HostClient,
@@ -48,46 +36,16 @@ impl AccountKindCache {
         let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) else {
             return AccountClassification::Unknown;
         };
-
-        {
-            let guard = self.entries.read().await;
-            if let Some(entry) = guard.get(account_id)
-                && entry.fetched_at.elapsed() < CACHE_TTL
-            {
-                return entry.classification;
-            }
-        }
-
         let Some(account) = fetch_runtime_account(host, account_id).await else {
             return AccountClassification::Unknown;
         };
-
         // Verify identity consistency between selected account and host runtime projection.
         if account.account_id != account_id
             || !account.provider_id.eq_ignore_ascii_case(expected_provider)
         {
             return AccountClassification::Unknown;
         }
-
-        let classification = classify_runtime_account(&account);
-        if classification != AccountClassification::Unknown {
-            let mut guard = self.entries.write().await;
-            if guard.len() >= MAX_CACHE_ENTRIES {
-                guard.retain(|_, v| v.fetched_at.elapsed() < CACHE_TTL);
-                if guard.len() >= MAX_CACHE_ENTRIES {
-                    guard.clear();
-                }
-            }
-            guard.insert(
-                account_id.to_owned(),
-                CachedAccount {
-                    fetched_at: Instant::now(),
-                    classification,
-                },
-            );
-        }
-
-        classification
+        classify_runtime_account(&account)
     }
 }
 

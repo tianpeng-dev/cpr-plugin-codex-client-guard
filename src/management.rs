@@ -161,6 +161,7 @@ async fn overview(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RulesPayload {
+    #[serde(deserialize_with = "Option::deserialize")]
     expected_version: Option<u64>,
     extra_allowed_ua_prefixes: Vec<String>,
     extra_blocked_ua_prefixes: Vec<String>,
@@ -293,8 +294,16 @@ async fn simulate(
         ("bypassed_query", "只读目录/查询请求始终放行")
     } else if !GuardConfig::is_protected_provider(Some(payload.provider.as_str())) {
         ("bypassed_provider", "非 OpenAI 渠道，不受本插件限制")
-    } else if config.oauth_only && !payload.account_kind.eq_ignore_ascii_case("oauth") {
-        ("bypassed_non_oauth", "仅限制 OAuth 账号，API Key 上游放行")
+    } else if payload.account_kind.eq_ignore_ascii_case("unknown") {
+        (
+            "bypassed_unknown_account",
+            "账号类型无法确认：告警并放行，避免误伤 API Key 上游",
+        )
+    } else if !payload.account_kind.eq_ignore_ascii_case("oauth") {
+        (
+            "bypassed_non_oauth",
+            "仅限制已确认的 OAuth 账号，API Key 上游放行",
+        )
     } else if result.allowed {
         ("allowed", "命中允许规则")
     } else if config.dry_run {

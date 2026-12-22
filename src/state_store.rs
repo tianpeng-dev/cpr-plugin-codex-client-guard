@@ -2,9 +2,9 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use gateway_plugin_sdk::{
@@ -92,6 +92,7 @@ pub struct HealthMetrics {
 }
 
 struct RulesMemory {
+    retry_after: u64,
     state: RulesLoadState,
     version: Option<u64>,
     rules: DynamicRules,
@@ -102,6 +103,7 @@ impl Default for RulesMemory {
     fn default() -> Self {
         Self {
             state: RulesLoadState::Uninitialized,
+            retry_after: 0,
             version: None,
             rules: DynamicRules::default(),
             last_error: None,
@@ -109,11 +111,40 @@ impl Default for RulesMemory {
     }
 }
 
+impl RulesMemory {
+    fn snapshot(&self) -> RulesSnapshot {
+        RulesSnapshot {
+            rules: self.rules.clone(),
+            version: self.version,
+            load_state: self.state,
+            last_error: self.last_error.clone(),
+        }
+    }
+    fn reusable(&self) -> bool {
+        self.state == RulesLoadState::Ready || now_ms() < self.retry_after
+    }
+}
+
+#[derive(Default)]
+struct AuditBase {
+    snapshot: AuditSnapshot,
+    version: Option<u64>,
+}
+
+// Only increments since the last acknowledged write. Never hold this ring across IPC.
+#[derive(Default)]
+struct Flagged {
+    blocked: u64,
+    dry_run: u64,
+    recent: VecDeque<AuditEvent>,
+}
+
+#[derive(Default)]
 struct InnerStore {
-    total_checked: AtomicU64,
-    total_allowed: AtomicU64,
-    total_blocked: AtomicU64,
-    total_dry_run: AtomicU64,
+    allowed: AtomicU64,
+    flagged: StdMutex<Flagged>,
+    audit_base: Mutex<Option<AuditBase>>,
+    next_flush: AtomicU64,
     account_lookup_ok: AtomicU64,
     account_lookup_fail: AtomicU64,
     unknown_account_count: AtomicU64,
@@ -122,45 +153,10 @@ struct InnerStore {
     audit_dropped_persists: AtomicU64,
     log_dropped_count: AtomicU64,
     last_audit_persist_ms: AtomicU64,
-    audit_hydrated: AtomicBool,
-    audit_dirty: AtomicBool,
-    recent: StdMutex<VecDeque<AuditEvent>>,
-    audit_version: Mutex<Option<u64>>,
-    audit_persist_lock: Mutex<()>,
     rules: RwLock<RulesMemory>,
     rules_load_lock: Mutex<()>,
 }
 
-impl Default for InnerStore {
-    fn default() -> Self {
-        Self {
-            total_checked: AtomicU64::new(0),
-            total_allowed: AtomicU64::new(0),
-            total_blocked: AtomicU64::new(0),
-            total_dry_run: AtomicU64::new(0),
-            account_lookup_ok: AtomicU64::new(0),
-            account_lookup_fail: AtomicU64::new(0),
-            unknown_account_count: AtomicU64::new(0),
-            missing_context_count: AtomicU64::new(0),
-            audit_write_failures: AtomicU64::new(0),
-            audit_dropped_persists: AtomicU64::new(0),
-            log_dropped_count: AtomicU64::new(0),
-            last_audit_persist_ms: AtomicU64::new(0),
-            audit_hydrated: AtomicBool::new(false),
-            audit_dirty: AtomicBool::new(false),
-            recent: StdMutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)),
-            audit_version: Mutex::new(None),
-            audit_persist_lock: Mutex::new(()),
-            rules: RwLock::new(RulesMemory::default()),
-            rules_load_lock: Mutex::new(()),
-        }
-    }
-}
-
-/// Non-blocking hot-path store:
-/// - Counters are lock-free atomics.
-/// - Recent events ring buffer lock is never held across `.await` or host RPC.
-/// - Rules persistence enforces strict caller-provided `expected_version` CAS.
 #[derive(Clone, Default)]
 pub struct GuardStore {
     inner: Arc<InnerStore>,
@@ -193,43 +189,51 @@ impl GuardStore {
         self.inner.log_dropped_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Lock-free hot-path counter update for allowed requests (zero RPC, zero contention).
-    pub fn record_allowed_fast(&self) {
-        self.inner.total_checked.fetch_add(1, Ordering::Relaxed);
-        self.inner.total_allowed.fetch_add(1, Ordering::Relaxed);
-        self.inner.audit_dirty.store(true, Ordering::Release);
+    pub async fn record_allowed(&self, host: &HostClient) {
+        self.inner.allowed.fetch_add(1, Ordering::Relaxed);
+        self.maybe_flush(host).await;
     }
 
-    /// Records a blocked or dry-run event into memory without holding the ring lock across RPC,
-    /// then performs a coalesced best-effort persistence using `try_lock` so bursts never stall.
-    pub async fn record_flagged(&self, host: &HostClient, event: AuditEvent, is_dry_run: bool) {
-        self.inner.total_checked.fetch_add(1, Ordering::Relaxed);
-        if is_dry_run {
-            self.inner.total_dry_run.fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.inner.total_blocked.fetch_add(1, Ordering::Relaxed);
-        }
-        {
-            let mut ring = self
-                .inner
-                .recent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if ring.len() >= MAX_RECENT_EVENTS {
-                ring.pop_back();
-            }
-            ring.push_front(event);
-        }
-        self.inner.audit_dirty.store(true, Ordering::Release);
+    fn flagged(&self) -> std::sync::MutexGuard<'_, Flagged> {
+        self.inner.flagged.lock().unwrap_or_else(|p| p.into_inner())
+    }
 
-        // Coalesce concurrent writes without blocking request threads.
-        let Ok(_persist_guard) = self.inner.audit_persist_lock.try_lock() else {
+    pub async fn record_flagged(&self, host: &HostClient, event: AuditEvent) {
+        {
+            let mut pending = self.flagged();
+            match event.action {
+                AuditAction::DryRun => pending.dry_run += 1,
+                AuditAction::Blocked => pending.blocked += 1,
+            }
+            if pending.recent.len() == MAX_RECENT_EVENTS {
+                pending.recent.pop_back();
+            }
+            pending.recent.push_front(event);
+        }
+        self.maybe_flush(host).await;
+    }
+
+    // HostClient expires with the parent call. Coalesce on traffic, never spawn detached RPCs.
+    async fn maybe_flush(&self, host: &HostClient) {
+        let now = now_ms();
+        if now < self.inner.next_flush.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut base) = self.inner.audit_base.try_lock() else {
             self.inner
                 .audit_dropped_persists
                 .fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if let Err(_err) = self.persist_audit_under_lock(host).await {
+        self.inner.next_flush.store(now + 5000, Ordering::Relaxed);
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_millis(40),
+                self.flush(host, &mut base, false)
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             self.inner
                 .audit_write_failures
                 .fetch_add(1, Ordering::Relaxed);
@@ -237,75 +241,48 @@ impl GuardStore {
     }
 
     pub async fn get_rules(&self, host: &HostClient) -> RulesSnapshot {
-        {
-            let guard = self.inner.rules.read().await;
-            if guard.state == RulesLoadState::Ready {
-                return RulesSnapshot {
-                    rules: guard.rules.clone(),
-                    version: guard.version,
-                    load_state: guard.state,
-                    last_error: guard.last_error.clone(),
-                };
-            }
+        let current = self.inner.rules.read().await;
+        if current.reusable() {
+            return current.snapshot();
         }
-        self.reload_rules(host).await
+        drop(current);
+        self.load_rules(host, false).await
     }
 
     pub async fn reload_rules(&self, host: &HostClient) -> RulesSnapshot {
+        self.load_rules(host, true).await
+    }
+
+    async fn load_rules(&self, host: &HostClient, force: bool) -> RulesSnapshot {
         let _load_guard = self.inner.rules_load_lock.lock().await;
-        match state_get(host, RULES_NAMESPACE, CURRENT_STATE_KEY).await {
-            Ok(result) => {
-                let mut guard = self.inner.rules.write().await;
-                match result.record {
-                    None => {
-                        guard.rules = DynamicRules::default();
-                        guard.version = None;
-                        guard.state = RulesLoadState::Ready;
-                        guard.last_error = None;
-                    }
-                    Some(record) => match serde_json::from_value::<DynamicRules>(record.value)
-                        .map_err(|err| format!("动态规则反序列化失败: {err}"))
-                        .and_then(DynamicRules::validate_and_dedup)
-                    {
-                        Ok(rules) => {
-                            guard.rules = rules;
-                            guard.version = Some(record.version);
-                            guard.state = RulesLoadState::Ready;
-                            guard.last_error = None;
-                        }
-                        Err(msg) => {
-                            guard.state = if guard.version.is_some() {
-                                RulesLoadState::Stale
-                            } else {
-                                RulesLoadState::Failed
-                            };
-                            guard.last_error = Some(msg);
-                        }
-                    },
-                }
-                RulesSnapshot {
-                    rules: guard.rules.clone(),
-                    version: guard.version,
-                    load_state: guard.state,
-                    last_error: guard.last_error.clone(),
-                }
-            }
-            Err(err) => {
-                let mut guard = self.inner.rules.write().await;
-                guard.state = if guard.version.is_some() {
-                    RulesLoadState::Stale
-                } else {
-                    RulesLoadState::Failed
-                };
-                guard.last_error = Some(format!("宿主读取动态规则失败: {}", err.message));
-                RulesSnapshot {
-                    rules: guard.rules.clone(),
-                    version: guard.version,
-                    load_state: guard.state,
-                    last_error: guard.last_error.clone(),
-                }
+        if !force {
+            let current = self.inner.rules.read().await;
+            if current.reusable() {
+                return current.snapshot();
             }
         }
+        let result = read_document::<DynamicRules>(host, RULES_NAMESPACE)
+            .await
+            .map_err(|err| format!("宿主读取动态规则失败: {}", err.message))
+            .and_then(|(rules, version)| rules.validate_and_dedup().map(|r| (r, version)));
+        let mut guard = self.inner.rules.write().await;
+        match result {
+            Ok((rules, version)) => {
+                guard.rules = rules;
+                guard.version = version;
+                guard.state = RulesLoadState::Ready;
+                guard.last_error = None;
+            }
+            Err(message) => {
+                guard.state = match guard.state {
+                    RulesLoadState::Ready | RulesLoadState::Stale => RulesLoadState::Stale,
+                    _ => RulesLoadState::Failed,
+                };
+                guard.retry_after = now_ms() + 2000;
+                guard.last_error = Some(message);
+            }
+        }
+        guard.snapshot()
     }
 
     /// True optimistic concurrency CAS: uses the caller-supplied `expected_version` directly.
@@ -318,90 +295,47 @@ impl GuardStore {
         let validated = rules
             .validate_and_dedup()
             .map_err(SaveRulesError::Validation)?;
-        let value = serde_json::to_value(&validated)
-            .map_err(|_| SaveRulesError::Host(PluginFault::new(ErrorCode::Fault, "encode error")))?;
+        let value = serde_json::to_value(&validated).map_err(|_| {
+            SaveRulesError::Host(PluginFault::new(ErrorCode::Fault, "encode error"))
+        })?;
 
         let _load_guard = self.inner.rules_load_lock.lock().await;
-        let put = state_put(host, RULES_NAMESPACE, CURRENT_STATE_KEY, value, expected_version)
-            .await
-            .map_err(SaveRulesError::Host)?;
+        let put = state_put(
+            host,
+            RULES_NAMESPACE,
+            CURRENT_STATE_KEY,
+            value,
+            expected_version,
+        )
+        .await
+        .map_err(SaveRulesError::Host)?;
 
         let mut guard = self.inner.rules.write().await;
-        guard.rules = validated.clone();
+        guard.rules = validated;
         guard.version = Some(put.version);
         guard.state = RulesLoadState::Ready;
         guard.last_error = None;
-
-        Ok(RulesSnapshot {
-            rules: validated,
-            version: Some(put.version),
-            load_state: RulesLoadState::Ready,
-            last_error: None,
-        })
+        Ok(guard.snapshot())
     }
 
     pub async fn snapshot_audit(&self, host: &HostClient) -> AuditSnapshot {
-        let _persist_guard = self.inner.audit_persist_lock.lock().await;
-        let _ = self.hydrate_audit_under_lock(host).await;
-        if self.inner.audit_dirty.load(Ordering::Acquire)
-            && self.persist_audit_under_lock(host).await.is_err()
-        {
+        let mut base = self.inner.audit_base.lock().await;
+        if self.flush(host, &mut base, false).await.is_err() {
             self.inner
                 .audit_write_failures
                 .fetch_add(1, Ordering::Relaxed);
         }
-        self.read_memory_snapshot()
+        let mut snapshot = self.pending();
+        if let Some(saved) = base.as_ref() {
+            snapshot.append_history(&saved.snapshot);
+        }
+        snapshot
     }
 
-    /// Persists the cleared state FIRST; only resets memory if persistence succeeds.
     pub async fn clear_audit(&self, host: &HostClient) -> Result<AuditSnapshot, PluginFault> {
-        let _persist_guard = self.inner.audit_persist_lock.lock().await;
-        let _ = self.hydrate_audit_under_lock(host).await;
-
-        let empty = AuditSnapshot::default();
-        let value = serde_json::to_value(&empty)
-            .map_err(|_| PluginFault::new(ErrorCode::Fault, "failed to encode audit"))?;
-
-        let mut version_guard = self.inner.audit_version.lock().await;
-        let new_version = match state_put(
-            host,
-            AUDIT_NAMESPACE,
-            CURRENT_STATE_KEY,
-            value.clone(),
-            *version_guard,
-        )
-        .await
-        {
-            Ok(put) => put.version,
-            Err(err) if err.code == ErrorCode::Conflict => {
-                let latest = state_get(host, AUDIT_NAMESPACE, CURRENT_STATE_KEY).await?;
-                let expected = latest.record.map(|r| r.version);
-                state_put(host, AUDIT_NAMESPACE, CURRENT_STATE_KEY, value, expected)
-                    .await?
-                    .version
-            }
-            Err(err) => return Err(err),
-        };
-        *version_guard = Some(new_version);
-
-        self.inner.total_checked.store(0, Ordering::Relaxed);
-        self.inner.total_allowed.store(0, Ordering::Relaxed);
-        self.inner.total_blocked.store(0, Ordering::Relaxed);
-        self.inner.total_dry_run.store(0, Ordering::Relaxed);
-        {
-            let mut ring = self
-                .inner
-                .recent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ring.clear();
-        }
-        self.inner.audit_hydrated.store(true, Ordering::Release);
-        self.inner.audit_dirty.store(false, Ordering::Release);
-        self.inner
-            .last_audit_persist_ms
-            .store(now_ms(), Ordering::Relaxed);
-        Ok(empty)
+        let mut base = self.inner.audit_base.lock().await;
+        self.flush(host, &mut base, true).await?;
+        Ok(self.pending())
     }
 
     pub async fn health_metrics(&self) -> HealthMetrics {
@@ -420,117 +354,129 @@ impl GuardStore {
         }
     }
 
-    fn read_memory_snapshot(&self) -> AuditSnapshot {
-        let recent = {
-            let ring = self
-                .inner
-                .recent
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            ring.iter().cloned().collect()
-        };
+    fn pending(&self) -> AuditSnapshot {
+        let allowed = self.inner.allowed.load(Ordering::Relaxed);
+        let flagged = self.flagged();
         AuditSnapshot {
-            total_checked: self.inner.total_checked.load(Ordering::Relaxed),
-            total_allowed: self.inner.total_allowed.load(Ordering::Relaxed),
-            total_blocked: self.inner.total_blocked.load(Ordering::Relaxed),
-            total_dry_run: self.inner.total_dry_run.load(Ordering::Relaxed),
-            recent,
+            total_checked: allowed + flagged.blocked + flagged.dry_run,
+            total_allowed: allowed,
+            total_blocked: flagged.blocked,
+            total_dry_run: flagged.dry_run,
+            recent: flagged.recent.iter().cloned().collect(),
         }
     }
 
-    async fn hydrate_audit_under_lock(&self, host: &HostClient) -> Result<(), PluginFault> {
-        if self.inner.audit_hydrated.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let result = state_get(host, AUDIT_NAMESPACE, CURRENT_STATE_KEY).await?;
-        let mut version_guard = self.inner.audit_version.lock().await;
-        if let Some(record) = result.record {
-            *version_guard = Some(record.version);
-            if let Ok(remote) = serde_json::from_value::<AuditSnapshot>(record.value) {
-                self.merge_remote_audit(remote);
-            }
-        }
-        self.inner.audit_hydrated.store(true, Ordering::Release);
-        Ok(())
+    fn acknowledge(&self, delta: &AuditSnapshot) {
+        self.inner
+            .allowed
+            .fetch_sub(delta.total_allowed, Ordering::Relaxed);
+        let mut flagged = self.flagged();
+        flagged.blocked -= delta.total_blocked;
+        flagged.dry_run -= delta.total_dry_run;
+        let remaining = (flagged.blocked + flagged.dry_run).min(MAX_RECENT_EVENTS as u64);
+        flagged.recent.truncate(remaining as usize);
     }
 
-    async fn persist_audit_under_lock(&self, host: &HostClient) -> Result<(), PluginFault> {
-        // Hydrate before first write so historical audit records are never clobbered on restart.
-        if !self.inner.audit_hydrated.load(Ordering::Acquire) {
-            self.hydrate_audit_under_lock(host).await?;
-        }
-        let snapshot = self.read_memory_snapshot();
-        let value = serde_json::to_value(&snapshot)
-            .map_err(|_| PluginFault::new(ErrorCode::Fault, "failed to encode audit"))?;
-
-        let mut version_guard = self.inner.audit_version.lock().await;
-        match state_put(host, AUDIT_NAMESPACE, CURRENT_STATE_KEY, value, *version_guard).await {
-            Ok(put) => {
-                *version_guard = Some(put.version);
-                self.inner.audit_dirty.store(false, Ordering::Release);
-                self.inner
-                    .last_audit_persist_ms
-                    .store(now_ms(), Ordering::Relaxed);
-                Ok(())
+    async fn flush(
+        &self,
+        host: &HostClient,
+        base: &mut Option<AuditBase>,
+        clear: bool,
+    ) -> Result<(), PluginFault> {
+        let delta = self.pending();
+        for attempt in 0..=1 {
+            if base.is_none() {
+                let (snapshot, version) = read_document(host, AUDIT_NAMESPACE).await?;
+                *base = Some(AuditBase { snapshot, version });
             }
-            Err(err) if err.code == ErrorCode::Conflict => {
-                let latest = state_get(host, AUDIT_NAMESPACE, CURRENT_STATE_KEY).await?;
-                let expected = latest.record.as_ref().map(|r| r.version);
-                if let Some(record) = latest.record
-                    && let Ok(remote) = serde_json::from_value::<AuditSnapshot>(record.value)
-                {
-                    self.merge_remote_audit(remote);
+            if !clear && delta.total_checked == 0 {
+                return Ok(());
+            }
+            let saved = base.as_ref().expect("hydrated above");
+            let mut snapshot = AuditSnapshot::default();
+            if !clear {
+                snapshot = delta.clone();
+                snapshot.append_history(&saved.snapshot);
+            }
+            let value = serde_json::to_value(&snapshot)
+                .map_err(|_| PluginFault::new(ErrorCode::Fault, "failed to encode audit"))?;
+            match state_put(
+                host,
+                AUDIT_NAMESPACE,
+                CURRENT_STATE_KEY,
+                value,
+                saved.version,
+            )
+            .await
+            {
+                Ok(put) => {
+                    *base = Some(AuditBase {
+                        snapshot,
+                        version: Some(put.version),
+                    });
+                    self.acknowledge(&delta);
+                    self.inner
+                        .last_audit_persist_ms
+                        .store(now_ms(), Ordering::Relaxed);
+                    return Ok(());
                 }
-                let merged = self.read_memory_snapshot();
-                let merged_value = serde_json::to_value(&merged)
-                    .map_err(|_| PluginFault::new(ErrorCode::Fault, "failed to encode audit"))?;
-                let put = state_put(
-                    host,
-                    AUDIT_NAMESPACE,
-                    CURRENT_STATE_KEY,
-                    merged_value,
-                    expected,
-                )
-                .await?;
-                *version_guard = Some(put.version);
-                self.inner.audit_dirty.store(false, Ordering::Release);
-                self.inner
-                    .last_audit_persist_ms
-                    .store(now_ms(), Ordering::Relaxed);
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
-    }
-
-    fn merge_remote_audit(&self, remote: AuditSnapshot) {
-        self.inner
-            .total_checked
-            .fetch_max(remote.total_checked, Ordering::Relaxed);
-        self.inner
-            .total_allowed
-            .fetch_max(remote.total_allowed, Ordering::Relaxed);
-        self.inner
-            .total_blocked
-            .fetch_max(remote.total_blocked, Ordering::Relaxed);
-        self.inner
-            .total_dry_run
-            .fetch_max(remote.total_dry_run, Ordering::Relaxed);
-
-        let mut ring = self
-            .inner
-            .recent
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for ev in remote.recent {
-            if ring.len() >= MAX_RECENT_EVENTS {
-                break;
-            }
-            if !ring.iter().any(|existing| existing == &ev) {
-                ring.push_back(ev);
+                Err(err) if err.code == ErrorCode::Conflict => {
+                    *base = None;
+                    if attempt == 1 || clear {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
             }
         }
+        unreachable!()
     }
+}
+
+impl AuditSnapshot {
+    fn append_history(&mut self, saved: &Self) {
+        self.total_checked = self.total_checked.saturating_add(saved.total_checked);
+        self.total_allowed = self.total_allowed.saturating_add(saved.total_allowed);
+        self.total_blocked = self.total_blocked.saturating_add(saved.total_blocked);
+        self.total_dry_run = self.total_dry_run.saturating_add(saved.total_dry_run);
+        self.recent.extend(
+            saved
+                .recent
+                .iter()
+                .take(MAX_RECENT_EVENTS.saturating_sub(self.recent.len()))
+                .cloned(),
+        );
+    }
+}
+
+// v0.1.0 records use guard/{rules,audit}. Never carry their CAS version into a new namespace.
+async fn read_document<T: serde::de::DeserializeOwned + Default>(
+    host: &HostClient,
+    namespace: &str,
+) -> Result<(T, Option<u64>), PluginFault> {
+    let invalid = || PluginFault::new(ErrorCode::Fault, "invalid stored document");
+    let (value, version) =
+        if let Some(record) = state_get(host, namespace, CURRENT_STATE_KEY).await?.record {
+            (record.value, Some(record.version))
+        } else if let Some(mut old) = state_get(host, "guard", namespace).await?.record {
+            if old
+                .value
+                .as_object_mut()
+                .and_then(|v| v.remove("kind"))
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                != Some(namespace)
+            {
+                return Err(invalid());
+            }
+            (old.value, None)
+        } else {
+            return Ok((T::default(), None));
+        };
+    Ok((
+        serde_json::from_value(value).map_err(|_| invalid())?,
+        version,
+    ))
 }
 
 pub enum SaveRulesError {

@@ -12,7 +12,7 @@ use gateway_plugin_sdk::{
     client::{AuthorError, ComposedPlugin, PluginBuilder, RequestCall},
 };
 
-use crate::{account_cache::AccountKindCache, config::GuardConfig, state_store::GuardStore};
+use crate::{account_cache::AccountClassifier, config::GuardConfig, state_store::GuardStore};
 
 pub const PLUGIN_ID: &str = "tianpeng.codex-client-guard";
 pub const AUTHOR_MANIFEST_JSON: &[u8] = include_bytes!("../plugin.json");
@@ -24,7 +24,7 @@ pub fn manifest() -> Result<Manifest, ManifestError> {
 pub fn plugin(config: GuardConfig) -> Result<ComposedPlugin, AuthorError> {
     let config = Arc::new(config);
     let store = GuardStore::default();
-    let accounts = Arc::new(AccountKindCache::default());
+    let accounts = Arc::new(AccountClassifier);
 
     let mw_config = Arc::clone(&config);
     let mw_store = store.clone();

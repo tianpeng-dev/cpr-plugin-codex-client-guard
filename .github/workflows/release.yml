@@ -62,17 +62,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.cargo"
-          export LOCKED=""
-          if [ -f Cargo.lock ]; then LOCKED="--locked"; fi
+          test -s Cargo.lock
           docker run --rm --user "$(id -u):$(id -g)" \
-            -e CARGO_HOME=/cargo -e HOME=/tmp -e TARGET -e LOCKED \
+            -e CARGO_HOME=/cargo -e HOME=/tmp -e TARGET \
             -v "$HOME/.cargo:/cargo" -v "$PWD:/workspace" \
             -w /workspace "$RUST_IMAGE" \
             bash -c '
               set -euo pipefail
-              cargo clippy $LOCKED --all-targets
-              cargo test $LOCKED
-              cargo build $LOCKED --release --target "$TARGET"
+              cargo fmt --all -- --check
+              cargo clippy --locked --all-targets
+              cargo test --locked
+              cargo build --locked --release --target "$TARGET"
             '
 
       - name: Assert GLIBC compatibility (<= 2.34 for AlmaLinux 9)
@@ -129,7 +129,7 @@ jobs:
         with:
           name: cargo-lock
           path: Cargo.lock
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 14
 
   release:
