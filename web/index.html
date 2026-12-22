@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Codex 客户端护盾</title>
+    <link rel="stylesheet" href="./app.css" />
+    <script defer src="./app.js"></script>
+  </head>
+  <body>
+    <main class="page">
+      <div id="banner" class="banner" hidden></div>
+
+      <section class="toolbar">
+        <div class="mode-badges">
+          <span id="status-badge" class="badge badge-neutral">加载中…</span>
+          <span id="scope-badge" class="badge badge-muted">attempt · 零正文拷贝</span>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" id="btn-refresh" class="btn btn-secondary">刷新数据</button>
+        </div>
+      </section>
+
+      <section class="stats-grid" aria-label="统计概览">
+        <article class="card stat-card">
+          <div class="stat-label">累计检查</div>
+          <div id="stat-checked" class="stat-value">0</div>
+        </article>
+        <article class="card stat-card">
+          <div class="stat-label">已放行</div>
+          <div id="stat-allowed" class="stat-value stat-ok">0</div>
+        </article>
+        <article class="card stat-card">
+          <div class="stat-label">已拦截</div>
+          <div id="stat-blocked" class="stat-value stat-danger">0</div>
+        </article>
+        <article class="card stat-card">
+          <div class="stat-label">影子命中（仅记录）</div>
+          <div id="stat-dryrun" class="stat-value stat-warn">0</div>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>当前生效策略</h2>
+            <p class="muted">核心开关与 Client Key / 分组作用域请在宿主「插件详情 → 设置 / 高级设置」中调整。</p>
+          </div>
+        </div>
+        <div id="policy-tags" class="tag-list"></div>
+      </section>
+
+      <section class="two-col">
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>在线规则模拟器</h2>
+              <p class="muted">输入任意请求头与端点，验证当前策略与动态白黑名单的判定结果。</p>
+            </div>
+          </div>
+          <div class="preset-row">
+            <button type="button" class="btn-chip" data-preset="cli">Codex CLI</button>
+            <button type="button" class="btn-chip" data-preset="desktop">Codex Desktop</button>
+            <button type="button" class="btn-chip" data-preset="sdk">Codex SDK</button>
+            <button type="button" class="btn-chip" data-preset="spoof">裸 UA 伪造</button>
+            <button type="button" class="btn-chip" data-preset="curl">普通 curl</button>
+          </div>
+          <form id="sim-form" class="form-stack">
+            <label class="field">
+              <span>User-Agent</span>
+              <input id="sim-ua" type="text" placeholder="例如：codex_cli_rs/0.144.1 (macOS)" />
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>originator（可选）</span>
+                <input id="sim-originator" type="text" placeholder="例如：Codex Desktop" />
+              </label>
+              <label class="field">
+                <span>version（可选）</span>
+                <input id="sim-version" type="text" placeholder="例如：1.8.2" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>x-client-name（可选）</span>
+                <input id="sim-xclient" type="text" placeholder="例如：chatgpt_remote" />
+              </label>
+              <label class="field">
+                <span>端点</span>
+                <select id="sim-endpoint">
+                  <option value="/v1/responses">/v1/responses</option>
+                  <option value="/v1/chat/completions">/v1/chat/completions</option>
+                  <option value="/v1/messages">/v1/messages</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="submit" id="btn-simulate" class="btn btn-primary">测试判定</button>
+            </div>
+          </form>
+          <div id="sim-result" class="sim-result" hidden></div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <div>
+              <h2>动态 UA 白 / 黑名单</h2>
+              <p class="muted">每行一个前缀（大小写不敏感），保存后立即生效，无需重启插件。黑名单优先于白名单和官方客户端规则。</p>
+            </div>
+          </div>
+          <form id="rules-form" class="form-stack">
+            <label class="field">
+              <span>动态放行前缀（白名单）</span>
+              <textarea id="rules-allow" rows="5" placeholder="每行一个 UA 前缀，例如：&#10;MyTrustedClient/"></textarea>
+            </label>
+            <label class="field">
+              <span>动态禁止前缀（黑名单）</span>
+              <textarea id="rules-block" rows="5" placeholder="每行一个 UA 前缀，例如：&#10;python-requests/"></textarea>
+            </label>
+            <div class="form-actions">
+              <button type="submit" id="btn-save-rules" class="btn btn-primary">保存动态规则</button>
+              <span id="rules-hint" class="muted"></span>
+            </div>
+          </form>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2>近期拦截 / 影子审计明细</h2>
+            <p class="muted">最多保留最近 100 条非放行记录（不含密钥与请求正文）。</p>
+          </div>
+          <button type="button" id="btn-clear-audit" class="btn btn-danger-outline">清空记录</button>
+        </div>
+        <div class="table-wrap">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>动作</th>
+                <th>原因</th>
+                <th>Client Key</th>
+                <th>模型 / 端点</th>
+                <th>User-Agent</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody">
+              <tr>
+                <td colspan="7" class="empty-cell">暂无记录</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>

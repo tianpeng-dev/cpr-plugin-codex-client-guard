@@ -1,0 +1,110 @@
+name: Build and Release Plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  RUST_IMAGE: 'rust:1.99.1-bookworm@sha256:9181b56c2a21ab1d5e73cffe04fc762426d30aa7fac3c91141dd033f49a7fc8b'
+  CPR_TAG: 'v3.68.0-rc.4'
+  TARGET: 'x86_64-unknown-linux-gnu'
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout plugin repo
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cpr-plugin-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cpr-plugin-
+
+      - name: Check, test, and build Linux x86_64 binary
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cargo"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e CARGO_HOME=/cargo -e HOME=/tmp -e TARGET \
+            -v "$HOME/.cargo:/cargo" -v "$PWD:/workspace" \
+            -w /workspace "$RUST_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              cargo clippy --all-targets
+              cargo test
+              cargo build --release --target "$TARGET"
+            '
+        env:
+          TARGET: ${{ env.TARGET }}
+
+      - name: Check binary GLIBC compatibility
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/cpr-plugin-codex-client-guard"
+          ls -lh "$BIN"
+          echo "=== HIGHEST GLIBC ==="
+          readelf -V "$BIN" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 10
+
+      - name: Build cpr-plugin CLI and package archive
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/cpr-host
+          git clone --depth 1 --branch "${CPR_TAG}" https://github.com/zyycn/codex-proxy-rs.git /tmp/cpr-host
+          mkdir -p dist
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e CARGO_HOME=/cargo -e HOME=/tmp \
+            -v "$HOME/.cargo:/cargo" \
+            -v "$PWD:/workspace" \
+            -v "/tmp/cpr-host:/cpr-host" \
+            -w /workspace "$RUST_IMAGE" \
+            bash -lc '
+              set -euo pipefail
+              cargo run --manifest-path /cpr-host/backend/Cargo.toml \
+                -p codex-proxy-plugin-cli --locked --release -- package \
+                --manifest /workspace/plugin.json \
+                --binary "/workspace/target/x86_64-unknown-linux-gnu/release/cpr-plugin-codex-client-guard" \
+                --target x86_64-unknown-linux-gnu \
+                --output-dir /workspace/dist
+            '
+          (cd dist && sha256sum *.tar.gz > checksums.txt)
+          ls -lh dist/
+          cat dist/checksums.txt
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-package-${{ env.TARGET }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Codex Client Guard ${TAG}" \
+              --generate-notes
+          fi

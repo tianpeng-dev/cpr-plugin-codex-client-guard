@@ -1,0 +1,317 @@
+{
+  "manifestVersion": 2,
+  "name": "codex-client-guard",
+  "displayName": "Codex 客户端护盾",
+  "publisher": "tianpeng",
+  "version": "0.1.0",
+  "description": "在 attempt 阶段以零正文拷贝方式限制 Codex（OpenAI OAuth）渠道仅允许官方 Codex 客户端调用，支持细粒度客户端开关、防伪造严格模式、影子审计与内置管理页",
+  "license": "Apache-2.0",
+  "author": "tianpeng-dev",
+  "engines": {
+    "codex-proxy-rs": ">=3.68.0-rc.1, <4.0.0"
+  },
+  "main": "bin/plugin",
+  "runtime": "trustedProcess",
+  "icon": "assets/icon.svg",
+  "contributes": {
+    "middleware": {
+      "version": 6,
+      "stages": [
+        "attempt"
+      ],
+      "inputFormats": [
+        "openai",
+        "chat_completions",
+        "anthropic"
+      ],
+      "outputFormats": [
+        "openai",
+        "chat_completions",
+        "anthropic"
+      ],
+      "omitBodyAt": [
+        "attempt"
+      ]
+    },
+    "management": {
+      "version": 2
+    }
+  },
+  "configurationSchema": {
+    "type": "object",
+    "properties": {
+      "enabled": {
+        "type": "boolean",
+        "title": "启用护盾",
+        "description": "关闭后所有请求透明放行，方便临时排障",
+        "default": true
+      },
+      "dryRun": {
+        "type": "boolean",
+        "title": "影子模式（仅记录不拦截）",
+        "description": "开启后仅记录命中的非 Codex 请求到审计日志，不会真正拒绝请求",
+        "default": false
+      },
+      "targetProviders": {
+        "type": "array",
+        "title": "受保护渠道（Provider）",
+        "description": "仅对命中这些 Provider 的上游尝试执行检查，默认仅限制 openai",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "default": [
+          "openai"
+        ]
+      },
+      "oauthOnly": {
+        "type": "boolean",
+        "title": "仅限制 OAuth 订阅账号",
+        "description": "开启后仅对认证类型为 oauth 的账号生效，放行普通 API Key 上游账号",
+        "default": true
+      },
+      "allowDesktop": {
+        "type": "boolean",
+        "title": "允许 Codex Desktop",
+        "description": "放行 Codex Desktop 客户端请求",
+        "default": true
+      },
+      "allowCli": {
+        "type": "boolean",
+        "title": "允许 Codex CLI / TUI / App Server",
+        "description": "放行 codex_cli_rs、codex-cli、codex-tui、codex-app-server、codex_mcp_server 等官方 CLI 客户端",
+        "default": true
+      },
+      "allowIde": {
+        "type": "boolean",
+        "title": "允许 Codex IDE 插件（VSCode）",
+        "description": "放行 codex_vscode 官方 IDE 扩展",
+        "default": true
+      },
+      "allowSdk": {
+        "type": "boolean",
+        "title": "允许 Codex SDK / Exec",
+        "description": "放行 codex_exec、codex_sdk_ts、codex_python_sdk；关闭可减少脚本批处理调用风险",
+        "default": false
+      },
+      "allowRemote": {
+        "type": "boolean",
+        "title": "允许 ChatGPT 远程客户端",
+        "description": "放行未携带 Desktop 版本头的官方远程客户端（chatgpt_remote）",
+        "default": true
+      },
+      "strictMode": {
+        "type": "boolean",
+        "title": "防伪造严格模式",
+        "description": "开启后要求客户端必须携带合法 SemVer 版本号（来自 version 头或 User-Agent 产品版本），拒绝仅伪造裸名称的请求",
+        "default": false
+      },
+      "blockChatCompletions": {
+        "type": "boolean",
+        "title": "禁止 /v1/chat/completions 入口",
+        "description": "官方 Codex 客户端默认使用 /v1/responses；开启后直接拒绝经由 Chat Completions 打入受保护渠道的请求",
+        "default": false
+      },
+      "allowCatalogQueries": {
+        "type": "boolean",
+        "title": "放行只读模型目录查询",
+        "description": "放行 operation=query 的只读目录探测，不影响客户端刷新模型列表",
+        "default": true
+      },
+      "extraAllowedUaPrefixes": {
+        "type": "array",
+        "title": "静态放行 UA 前缀白名单",
+        "description": "命中任意前缀（大小写不敏感）的 User-Agent 将直接放行；也可在插件管理页动态维护",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "default": []
+      },
+      "blockedUaPrefixes": {
+        "type": "array",
+        "title": "静态禁止 UA 前缀黑名单",
+        "description": "优先级最高；命中任意前缀（大小写不敏感）的请求将被直接拒绝",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "default": []
+      },
+      "rejectStatus": {
+        "type": "integer",
+        "title": "拒绝响应状态码",
+        "description": "拦截非 Codex 客户端时返回的 HTTP 状态码（403 或 400）",
+        "enum": [
+          403,
+          400
+        ],
+        "default": 403
+      },
+      "rejectMessage": {
+        "type": "string",
+        "title": "自定义拦截提示语",
+        "description": "拒绝请求时返回给客户端的错误提示文案",
+        "minLength": 1,
+        "maxLength": 512,
+        "default": "Only official Codex clients are allowed on this channel."
+      },
+      "logRejections": {
+        "type": "boolean",
+        "title": "写入宿主审计日志",
+        "description": "通过宿主 host.log 记录被拦截或影子命中的请求摘要（不含密钥与正文）",
+        "default": true
+      }
+    },
+    "additionalProperties": false
+  },
+  "resources": {
+    "assets/icon.svg": "image/svg+xml",
+    "web/index.html": "text/html",
+    "web/app.js": "text/javascript",
+    "web/app.css": "text/css"
+  },
+  "state": [
+    {
+      "namespace": "guard",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "audit",
+              "rules"
+            ]
+          },
+          "totalChecked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalAllowed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalBlocked": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totalDryRun": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "recent": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "required": [
+                "timestampMs",
+                "action",
+                "reason",
+                "clientKeyId",
+                "endpoint",
+                "transport",
+                "userAgent"
+              ],
+              "properties": {
+                "timestampMs": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "action": {
+                  "enum": [
+                    "blocked",
+                    "dry_run"
+                  ]
+                },
+                "reason": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "category": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "clientKeyId": {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                "provider": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 64
+                },
+                "accountId": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                },
+                "model": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                },
+                "endpoint": {
+                  "type": "string",
+                  "maxLength": 128
+                },
+                "transport": {
+                  "type": "string",
+                  "maxLength": 32
+                },
+                "userAgent": {
+                  "type": "string",
+                  "maxLength": 200
+                },
+                "originator": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "maxLength": 128
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "extraAllowedUaPrefixes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "extraBlockedUaPrefixes": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 4,
+      "maximumBytes": 262144,
+      "maximumValueBytes": 262144,
+      "migratesFrom": []
+    }
+  ]
+}
