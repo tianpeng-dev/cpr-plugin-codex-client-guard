@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::config::{DynamicRules, GuardConfig};
 
-const POLICY_NAMESPACE: &str = "policy4";
+const POLICY_NAMESPACE: &str = "policy5";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,9 +51,20 @@ async fn read_policy(
     Ok((config, rules, None))
 }
 
-// Keep v0.3 as the read-only baseline for restore and downgrade. Never use its CAS in v0.4.
+// Legacy documents remain read-only. Each policy namespace has its own version.
 pub async fn inherited(host: &HostClient) -> Result<(Option<GuardConfig>, DynamicRules), String> {
     let failure = |err: PluginFault| format!("读取继承策略失败，{}", err.message);
+    if let Some(record) = state_get(host, "policy4", CURRENT_STATE_KEY)
+        .await
+        .map_err(failure)?
+        .record
+    {
+        let old: Policy = serde_json::from_value(record.value).map_err(|_| "v0.4 策略格式无效")?;
+        return Ok((
+            Some(old.config.validated()?),
+            old.rules.validate_and_dedup()?,
+        ));
+    }
     if let Some(record) = state_get(host, "policy", CURRENT_STATE_KEY)
         .await
         .map_err(failure)?

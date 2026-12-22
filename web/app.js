@@ -196,7 +196,13 @@
     ["requireThread", "线程标识", "thread-id 或 thread_id"],
   ];
   const pairKeys = ["allowPairs", "denyPairs"],
-    scalarKeys = ["fingerprintMode", "minCore", "maxCore"];
+    listKeys = [...pairKeys, "accountIds", "fingerprintRules"],
+    scopeNames = {
+      all: "全部账号",
+      include: "仅选中账号",
+      exclude: "排除选中账号",
+    },
+    scalarKeys = ["accountScope", "fingerprintMode", "minCore", "maxCore"];
   const fpNames = { observe: "仅观察", enforce: "按策略处理", off: "关闭" };
   const advanced = [
     [
@@ -277,6 +283,9 @@
   ];
   const labels = {
     mode: "运行模式",
+    accountScope: "保护范围",
+    accountIds: "指定账号",
+    fingerprintRules: "自定义指纹",
     fingerprintMode: "指纹校验",
     minCore: "最低引擎版本",
     maxCore: "最高引擎版本",
@@ -293,7 +302,7 @@
   const override = () =>
     state.rulesVersion == null
       ? state.legacy
-        ? "继承 v0.3 策略"
+        ? "继承旧版策略"
         : "宿主初始配置"
       : "页面策略 v" + state.rulesVersion;
   async function action(work) {
@@ -367,7 +376,7 @@
       blockedUaPrefixes: lines("blockedUaPrefixes"),
     };
     for (const [key] of fields) config[key] = $(key).checked;
-    for (const k of pairKeys) config[k] = lines(k);
+    for (const k of listKeys) config[k] = lines(k);
     for (const k of scalarKeys) config[k] = $(k).value.trim();
     const rules = {
       extraAllowedUaPrefixes: lines("extraAllowedUaPrefixes"),
@@ -384,11 +393,12 @@
       blockedUaPrefixes: c.blockedUaPrefixes,
     };
     for (const [k] of fields) result[k] = c[k];
-    for (const k of pairKeys) result[k] = c[k] || [];
+    for (const k of listKeys) result[k] = c[k] || [];
     for (const k of scalarKeys) result[k] = c[k] ?? "";
     return result;
   }
   function describe(k, v) {
+    if (k === "accountScope") return scopeNames[v];
     if (k === "fingerprintMode") return fpNames[v];
     if (k === "minCore" || k === "maxCore") return v || "不限制";
     if (k === "mode") return modes[v][0];
@@ -401,6 +411,63 @@
     Object.keys(labels).filter((k) => !equal(from[k], to[k]));
   const rangeName = () =>
     ({ session: "本次启动", day: "最近 24 小时", history: "历史累计" })[range];
+  const accountOptions = new Map();
+  let cursor = null,
+    loaded = false,
+    loading = false;
+  function renderAccounts() {
+    const q = $("searchAccounts").value.trim().toLowerCase(),
+      selected = new Set(lines("accountIds"));
+    const list = $("choices");
+    list.replaceChildren();
+    const options = new Map(accountOptions);
+    for (const id of selected) if (!options.has(id)) options.set(id, { id });
+    for (const { id, name, enabled } of options.values()) {
+      if (![id, name || ""].some((s) => s.toLowerCase().includes(q))) continue;
+      const label = node("label"),
+        box = node("input"),
+        span = node(
+          "span",
+          (name || id) + (enabled === false ? " · 已停用" : ""),
+        );
+      box.type = "checkbox";
+      box.value = id;
+      box.checked = selected.has(id);
+      box.oninput = () => {
+        const ids = new Set(lines("accountIds"));
+        if (box.checked) ids.add(id);
+        else ids.delete(id);
+        $("accountIds").value = [...ids].join("\n");
+      };
+      if (name) span.append(node("small", id));
+      label.append(box, span);
+      list.append(label);
+    }
+    if (!list.childElementCount && loaded)
+      list.append(node("p", "没有匹配的 OAuth 账号"));
+  }
+  async function loadAccounts() {
+    if (loading) return;
+    const button = $("loadAccounts");
+    loading = true;
+    button.disabled = true;
+    button.textContent = "正在加载…";
+    try {
+      const data = await post("accounts", { cursor });
+      for (const a of data.accounts) accountOptions.set(a.id, a);
+      cursor = data.nextCursor;
+      loaded = true;
+      renderAccounts();
+      button.textContent = "加载更多";
+      button.hidden = !cursor;
+    } catch {
+      button.textContent = "加载失败，点击重试或手动填写 ID";
+      $("manual").open = true;
+    } finally {
+      loading = false;
+      button.disabled = false;
+    }
+  }
   function validate() {
     let count = 0;
     const entries = [],
@@ -490,20 +557,65 @@
         .split(".")
         .map((x, i) => BigInt(x) - BigInt(b.split(".")[i]))
         .find((n) => n !== 0n);
+    const ids = lines("accountIds"),
+      scoped = $("accountScope").value !== "all";
+    $("selection").hidden = !scoped;
+    $("selectedCount").textContent =
+      "已选 " + new Set(ids).size + " 个账号 · 手动编辑 ID";
+    const scopeError =
+      scoped && !ids.length
+        ? "请选择账号或手动填写 ID"
+        : ids.length > 256 || ids.some((id) => !/^[a-z0-9_-]{1,128}$/i.test(id))
+          ? "请检查账号 ID，最多 256 个"
+          : "";
+    $("scopeError").textContent = scopeError;
+    if (scopeError) extra.push(["accounts", "accountIds"]);
+    const custom = lines("fingerprintRules");
+    const broken = custom.findIndex((rule) => {
+      const parts = rule.toLowerCase().split(":");
+      return (
+        rule.length > 256 ||
+        /[^\x20-\x7e]/.test(rule) ||
+        parts.length > 2 ||
+        (parts.length === 2 &&
+          parts[0].split(",").some((s) => !Object.hasOwn(names, s.trim()))) ||
+        parts.at(-1).split("|").length > 8 ||
+        parts
+          .at(-1)
+          .split("|")
+          .some(
+            (v) =>
+              !/^(?:[a-z0-9_-]{1,128}|[a-z0-9_-]{3,128}\*)$/i.test(v.trim()),
+          )
+      );
+    });
+    $("fpCount").textContent = custom.length ? custom.length + " 条" : "";
     const off = $("fingerprintMode").value === "off";
     $("signals").hidden = off;
     $("signalHelp").textContent = off
       ? "关闭后不再统计新样本"
       : "只检查请求头是否存在，不保存标识值。选中项需全部满足。";
-    const msg = ![min, max].every(valid)
-      ? "请填写三段数字，例如 0.179.0"
-      : min && max && cmp(min, max) > 0n
-        ? "最低版本不能高于最高版本"
-        : !off && !signals.some(([k]) => $(k).checked)
-          ? "请至少选择一项指纹或关闭验证"
-          : "";
+    $("customFp").hidden = off && broken < 0 && custom.length <= 32;
+    const msg =
+      custom.length > 32
+        ? "指纹规则最多 32 行"
+        : broken >= 0
+          ? "指纹规则第 " + (broken + 1) + " 行格式错误"
+          : ![min, max].every(valid)
+            ? "请填写三段数字，例如 0.179.0"
+            : min && max && cmp(min, max) > 0n
+              ? "最低版本不能高于最高版本"
+              : !off && !custom.length && !signals.some(([k]) => $(k).checked)
+                ? "请至少选择一项指纹或关闭验证"
+                : "";
     $("verifyError").textContent = msg;
-    if (msg) extra.push(["verification", "fingerprintMode"]);
+    if (msg)
+      extra.push([
+        "verification",
+        broken >= 0 || custom.length > 32
+          ? "fingerprintRules"
+          : "fingerprintMode",
+      ]);
     $("pairCount").textContent =
       "放行 " +
       lines("allowPairs").length +
@@ -545,6 +657,8 @@
         const [panel, key] = extra[0];
         showPanel(panel);
         if (panel === "lists") $("paired").open = true;
+        if (key === "accountIds") $("manual").open = true;
+        if (key === "fingerprintRules") $("customFp").open = true;
         $(key).focus();
         return;
       }
@@ -583,8 +697,10 @@
     $("missingContextPolicy").value = v.missingContextPolicy;
     for (const k of scalarKeys) $(k).value = v[k];
     $("paired").open = !!(v.allowPairs.length + v.denyPairs.length);
-    for (const k of pairKeys) $(k).value = v[k].join("\n");
+    for (const k of listKeys) $(k).value = v[k].join("\n");
     for (const [k] of groups) $(k).value = v[k].join("\n");
+    $("searchAccounts").value = "";
+    renderAccounts();
     $("staticRules").open = !!(
       v.staticAllow.length + v.blockedUaPrefixes.length
     );
@@ -1002,6 +1118,8 @@
       "拒绝",
       "命中率",
       "待复核",
+      "指纹满足",
+      "仅缺指纹",
     ])
       th.append(node("th", col));
     thead.append(th);
@@ -1018,21 +1136,28 @@
       button.setAttribute("aria-label", "查看 " + name + " 命中记录");
       td.append(button);
       tr.append(td);
+      const [samples, matched, extra] = fp?.byClient?.[code] || [0, 0, 0];
       for (const [k, v] of [
         n,
         d,
         b,
         n ? (((d + b) * 100) / n).toFixed(1) + "%" : "—",
         r,
+        samples ? format(matched) + " / " + format(samples) : "—",
+        samples ? extra : "—",
       ].entries()) {
-        const cell = node("td", v, k === 4 && r ? "warn" : "");
+        const cell = node(
+          "td",
+          v,
+          (k === 4 && r) || (k === 6 && extra) ? "warn" : "",
+        );
         cell.dataset.label = th.children[k + 1].textContent;
         tr.append(cell);
       }
       tbody.append(tr);
     }
     $("legend").textContent =
-      "命中率按影子命中与拒绝之和计算 · 受检按完成事件或调度拒绝计数 · 待复核仅为特征提示，不能证明身份" +
+      "待复核为带官方特征的命中，不能证明误伤。指纹满足显示通过数 / 适用样本。仅缺指纹为观察时其他检查通过、改为要求指纹后会新增命中的请求。按当时策略统计。" +
       (range === "day" ? " · 按分钟汇总" : "");
     renderAudit();
   }
@@ -1043,7 +1168,12 @@
       m = mode(c);
     $("mode").textContent = modes[m][0];
     $("mode").className = m === "enforce" ? "warn" : "";
-    $("scope").textContent = "OpenAI OAuth · " + modes[m][1];
+    $("scope").textContent =
+      "OpenAI OAuth · " +
+      scopeNames[c.accountScope] +
+      (c.accountScope === "all" ? "" : " " + c.accountIds.length + " 个") +
+      " · " +
+      modes[m][1];
     $("summary").replaceChildren();
     for (const [allowed, label] of [
       [true, "允许"],
@@ -1174,6 +1304,12 @@
     advanced.forEach((item) => addSwitch("checks", item));
     for (const b of all("[data-panel]"))
       b.onclick = () => showPanel(b.dataset.panel);
+    $("loadAccounts").onclick = loadAccounts;
+    $("searchAccounts").oninput = renderAccounts;
+    $("accountScope").oninput = () => {
+      if ($("accountScope").value !== "all" && !loaded) loadAccounts();
+    };
+    $("accountIds").oninput = renderAccounts;
     $("edit").onclick = () => edit();
     for (const [k] of clients) {
       const tag = node("small", null, "switchState");
@@ -1215,7 +1351,11 @@
     };
     $("merge").onclick = merge;
     $("editor").oninput = (e) => {
-      if ($("draftSim").contains(e.target) || $("conflict").contains(e.target))
+      if (
+        e.target.id === "searchAccounts" ||
+        $("draftSim").contains(e.target) ||
+        $("conflict").contains(e.target)
+      )
         return;
       $("result").textContent = "";
       if (mergePlan) {
@@ -1294,7 +1434,7 @@
       );
     $("downgrade").onclick = () =>
       confirmAction(
-        "准备回退到 v0.3.0？",
+        "准备回退到 v0.4.0？",
         "请先在高级设置恢复继承策略。此操作会清除新版分类和时段统计，累计审计和命中明细保留。随后立即停用实例并回退。",
         "移除新版统计",
         () =>
@@ -1336,6 +1476,11 @@
         for (const key of Object.keys(PRESETS.cli)) body[key] = $(key).value;
         for (const k of ["codexHeader", "sessionHeader", "threadHeader"])
           body[k] = $(k).checked;
+        body.accountId = $("simAccount").value.trim();
+        body.customHeaders = $("simHeaders")
+          .value.split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
         body.userAgent = body.ua;
         body.xClientName = body.xclient;
         delete body.ua;

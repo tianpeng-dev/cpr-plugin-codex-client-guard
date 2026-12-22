@@ -10,6 +10,46 @@ pub enum FingerprintMode {
     Enforce,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountScope {
+    #[default]
+    All,
+    Include,
+    Exclude,
+}
+
+pub fn header_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn valid_rule(s: &str) -> bool {
+    if s.len() > 256 || !s.is_ascii() || s.chars().any(char::is_control) {
+        return false;
+    }
+    let mut patterns = s;
+    if let Some((targets, rest)) = s.split_once(':') {
+        if !targets
+            .split(',')
+            .all(|t| crate::insights::NAMES.contains(&t.trim()))
+        {
+            return false;
+        }
+        patterns = rest;
+    }
+    patterns.split('|').count() <= 8
+        && patterns
+            .split('|')
+            .map(str::trim)
+            .all(|p| match p.strip_suffix('*') {
+                Some(prefix) => prefix.len() >= 3 && header_name(prefix),
+                None => header_name(p),
+            })
+}
+
 pub const TARGET_PROVIDER_OPENAI: &str = "openai";
 pub const MAX_RULE_ITEMS: usize = 64;
 pub const MAX_RULE_LENGTH: usize = 128;
@@ -45,6 +85,9 @@ pub struct GuardConfig {
     pub require_codex_header: bool,
     pub require_session: bool,
     pub require_thread: bool,
+    pub account_scope: AccountScope,
+    pub account_ids: Vec<String>,
+    pub fingerprint_rules: Vec<String>,
     pub fingerprint_mode: FingerprintMode,
     pub min_core: String,
     pub max_core: String,
@@ -83,12 +126,15 @@ impl Default for GuardConfig {
             allow_ide: true,
             allow_sdk: true,
             allow_exec: true,
-            allow_app_server: false,
+            allow_app_server: true,
             allow_mcp: true,
             observe_unknown: true,
             require_codex_header: true,
             require_session: false,
             require_thread: false,
+            account_scope: AccountScope::All,
+            account_ids: vec![],
+            fingerprint_rules: vec![],
             fingerprint_mode: FingerprintMode::default(),
             min_core: String::default(),
             max_core: String::default(),
@@ -122,11 +168,43 @@ impl GuardConfig {
         };
         config.validated()
     }
+    pub fn in_scope(&self, id: &str) -> bool {
+        match self.account_scope {
+            AccountScope::All => true,
+            AccountScope::Include => self.account_ids.iter().any(|a| a == id),
+            AccountScope::Exclude => !self.account_ids.iter().any(|a| a == id),
+        }
+    }
     pub fn validated(self) -> Result<Self, String> {
         let mut config = self;
         config.extra_allowed_ua_prefixes =
             validate_allow_prefixes(&config.extra_allowed_ua_prefixes)?;
         config.blocked_ua_prefixes = validate_block_prefixes(&config.blocked_ua_prefixes)?;
+        if config.account_ids.len() > 256
+            || (config.account_scope != AccountScope::All && config.account_ids.is_empty())
+            || config.account_ids.iter().any(|id| !header_name(id))
+        {
+            return Err("指定范围请填写 1 至 256 个有效的账号 ID".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        config.account_ids.retain(|id| seen.insert(id.clone()));
+        if config.fingerprint_rules.len() > 32 {
+            return Err("指纹规则最多 32 行".into());
+        }
+        for (i, rule) in config.fingerprint_rules.iter_mut().enumerate() {
+            rule.make_ascii_lowercase();
+            if !valid_rule(rule) {
+                return Err(format!("指纹规则第 {} 行格式错误", i + 1));
+            }
+        }
+        if config.fingerprint_mode != FingerprintMode::Off
+            && !(config.require_codex_header
+                || config.require_thread
+                || config.require_session
+                || !config.fingerprint_rules.is_empty())
+        {
+            return Err("请选择内置指纹或填写自定义规则".into());
+        }
         let bounds = [&config.min_core, &config.max_core].map(|s| {
             if s.is_empty() {
                 return Ok(None);

@@ -930,7 +930,7 @@ dialog .actions {
   }
   tbody tr {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     padding: 6px;
     border-radius: 8px;
   }
@@ -1077,4 +1077,31 @@ dialog {
 }
 #signals[hidden] {
   display: none;
+}
+
+#choices {
+  max-height: 240px;
+  overflow: auto;
+}
+#choices label {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+#choices small {
+  display: block;
+  color: var(--secondary);
+  font-family: var(--mono);
+}
+#breakdown {
+  overflow-x: auto;
+}
+#breakdown th {
+  white-space: nowrap;
+}
+#breakdown td {
+  overflow-wrap: anywhere;
 }

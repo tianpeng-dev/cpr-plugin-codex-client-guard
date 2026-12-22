@@ -64,6 +64,14 @@ for (const [key, option] of Object.entries(
     await page.exposeFunction("bridgeTest", ({ method, path, body }) => {
       let result = data,
         status = 200;
+      if (path === "api/accounts")
+        return {
+          status,
+          result: {
+            accounts: [{ id: "acct_demo", name: "Demo", enabled: true }],
+            nextCursor: null,
+          },
+        };
       if (path === "api/policy") {
         const update = JSON.parse(body);
         if (update.expectedVersion !== data.rulesVersion) {
@@ -155,9 +163,21 @@ for (const [key, option] of Object.entries(
     }
     await click("#edit");
     assert(await page.isChecked("#allowExec"));
-    assert(!(await page.isChecked("#allowAppServer")));
+    assert(await page.isChecked("#allowAppServer"));
     await click("#allowSdk");
+    await click("[data-panel=accounts]");
+    await page.selectOption("#accountScope", "include");
+    assert(await page.isDisabled("#save"));
+    await click("#choices input");
+    assert.equal(await page.inputValue("#accountIds"), "acct_demo");
+    assert(await page.isEnabled("#save"));
+    await page.fill("#searchAccounts", "Other");
+    assert.equal(await page.locator("#choices input").count(), 0);
     await click("[data-panel=verification]");
+    await click("#customFp summary");
+    await page.fill("#fingerprintRules", "fake: *");
+    assert(await page.isDisabled("#save"));
+    await page.fill("#fingerprintRules", "desktop,cli: x-demo-* | session-id");
     await page.fill("#minCore", "0.181.0");
     await page.fill("#maxCore", "0.179.0");
     assert(await page.isDisabled("#save"));

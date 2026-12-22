@@ -170,6 +170,16 @@
                 </select></label
               >
               <label
+                >模拟账号 ID<input
+                  id="simAccount"
+                  placeholder="指定账号范围时填写"
+              /></label>
+              <label
+                >额外指纹头<input
+                  id="simHeaders"
+                  placeholder="仅头名，逗号分隔"
+              /></label>
+              <label
                 >操作<select id="operation">
                   <option value="generate">模型推理</option>
                   <option value="query">目录查询</option>
@@ -230,11 +240,51 @@
         <div class="panel">
           <nav aria-label="策略分区">
             <button data-panel="access">客户端</button
+            ><button data-panel="accounts">账号</button
             ><button data-panel="lists">名单</button
             ><button data-panel="verification">验证</button
             ><button data-panel="advanced">高级</button>
           </nav>
           <div id="access" class="switchGrid"></div>
+          <div id="accounts" hidden>
+            <label class="setting"
+              ><span
+                >保护范围<small
+                  >仅适用于 OpenAI OAuth，范围外不检查、不计入统计。</small
+                ></span
+              >
+              <select id="accountScope">
+                <option value="all">全部账号</option>
+                <option value="include">仅选中账号</option>
+                <option value="exclude">排除选中账号</option>
+              </select></label
+            >
+            <div id="selection" hidden>
+              <div class="grid">
+                <label class="full"
+                  >筛选已加载的账号<input
+                    type="search"
+                    id="searchAccounts"
+                    placeholder="搜索名称或 ID"
+                /></label>
+              </div>
+              <div id="choices"></div>
+              <button id="loadAccounts" class="link">加载账号</button>
+              <details id="manual">
+                <summary id="selectedCount">已选 0 个账号</summary>
+                <div class="grid">
+                  <label class="full"
+                    >账号 ID，每行一个，最多 256 个<textarea
+                      rows="3"
+                      id="accountIds"
+                      spellcheck="false"
+                    ></textarea>
+                  </label>
+                </div>
+              </details>
+            </div>
+            <p id="scopeError" role="alert" class="danger"></p>
+          </div>
           <div id="lists" hidden>
             <p>
               每行一个前缀，忽略大小写，每组最多 64
@@ -311,6 +361,27 @@
             >
             <div id="signals" class="switchGrid"></div>
             <p id="signalHelp"></p>
+            <details id="customFp">
+              <summary>自定义指纹 <small id="fpCount"></small></summary>
+              <div class="grid">
+                <label class="full"
+                  >额外要求的请求头名称<textarea
+                    spellcheck="false"
+                    rows="3"
+                    id="fingerprintRules"
+                    placeholder="desktop,cli: x-codex-* | session-id"
+                  ></textarea>
+                </label>
+              </div>
+              <p>
+                每行都要满足，同一行用 | 分隔可选项。末尾 * 匹配前缀，至少写 3
+                个字符。只填头名，忽略大小写。最多 32 行，每行 8 项。
+              </p>
+              <p>
+                冒号前可限定客户端，省略时适用全部。可选
+                desktop、cli、ide、remote、sdk、exec、app_server、mcp、custom_allowlist、unknown。
+              </p>
+            </details>
             <div class="grid">
               <label
                 >最低 Core 版本<input

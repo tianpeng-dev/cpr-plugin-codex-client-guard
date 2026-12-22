@@ -86,7 +86,7 @@ fn sample_runtime_account(
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
-    assert_eq!(parsed.version.to_string(), "0.4.0");
+    assert_eq!(parsed.version.to_string(), "0.5.0");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -1226,7 +1226,7 @@ async fn segmented_history_session_review_and_reset() {
     assert_eq!(o["insights"]["history"]["totalChecked"], 3);
     let saved = h.state.clone();
     let packed = saved
-        .get(&("insights4".into(), "current".into()))
+        .get(&("insights5".into(), "current".into()))
         .unwrap()
         .0
         .to_string();
@@ -1271,7 +1271,7 @@ async fn downgrade_keeps_audit_and_does_not_recreate_namespace() {
     assert_eq!(o["insights"]["paused"], true);
     assert!(
         !h.state
-            .contains_key(&("insights4".into(), "current".into()))
+            .contains_key(&("insights5".into(), "current".into()))
     );
     h.shutdown(task).await;
 }
@@ -1305,6 +1305,8 @@ fn official_variants_and_independent_switches() {
     cfg.allow_cli = false;
     assert!(check("codex_exec", &cfg).allowed);
     assert!(!check("codex_sdk_ts", &cfg).allowed);
+    assert!(check("codex-app-server-sdk", &cfg).allowed);
+    cfg.allow_app_server = false;
     assert!(!check("codex-app-server-sdk", &cfg).allowed);
     assert!(check("codex_mcp_server", &cfg).allowed);
     cfg.allow_app_server = true;
@@ -1420,5 +1422,125 @@ async fn observe_unknown_and_coverage_skip_catalog_and_simulation() {
     let o = h.overview(9).await;
     assert_eq!(o["insights"]["session"]["fingerprints"]["samples"], 1);
     assert_eq!(o["audit"]["totalDryRun"], 1);
+    h.shutdown(t).await;
+}
+
+#[test]
+fn custom_fingerprints_are_header_names_and_scoped_conjunctions() {
+    use cpr_plugin_codex_client_guard::detector::fingerprint_check;
+    let c = GuardConfig::from_value(
+        &json!({"fingerprintMode":"enforce","requireCodexHeader":false,
+        "fingerprintRules":["desktop,app_server: X-Project-* | Session-ID","desktop: x-extra"]}),
+    )
+    .unwrap();
+    let check = |headers: &[_], category| {
+        fingerprint_check(
+            HeaderSignals::from_middleware_headers(headers),
+            &c,
+            category,
+        )
+    };
+    assert_eq!(check(&[], "cli"), None);
+    assert_eq!(check(&[hdr("session-id", "yes")], "desktop"), Some(false));
+    assert_eq!(
+        check(&[hdr("Session-ID", "yes"), hdr("X-EXTRA", "ok")], "desktop"),
+        Some(true)
+    );
+    assert_eq!(
+        check(&[hdr("x-project-id", " ")], "app_server"),
+        Some(false)
+    );
+    assert_eq!(
+        check(&[hdr("x-project-id", "yes")], "app_server"),
+        Some(true)
+    );
+    assert_eq!(
+        check(&[hdr("session-id-more", "yes")], "app_server"),
+        Some(false)
+    );
+    for s in [
+        "*",
+        "x-*",
+        "x-foo**",
+        "x-foo|",
+        "desktop,: foo",
+        "weird: x-test",
+        "x-test: foo",
+        "x-foo\nx-bar",
+        "x-a=token",
+    ] {
+        assert!(
+            GuardConfig::from_value(&json!({"fingerprintRules":[s]})).is_err(),
+            "{s}"
+        );
+    }
+    for p in [
+        json!({"accountScope":"include"}),
+        json!({"accountScope":"exclude","accountIds":["bad id"]}),
+        json!({"accountIds":vec!["id";257]}),
+    ] {
+        assert!(GuardConfig::from_value(&p).is_err())
+    }
+}
+
+#[tokio::test]
+async fn scopes_match_simulator_scheduler_and_completed_samples() {
+    for (scope, list) in [("include", "acct"), ("exclude", "other")] {
+        let c=GuardConfig::from_value(&json!({"accountScope":scope,"accountIds":[list],"dryRun":false,"observeUnknown":false,"requireCodexHeader":false,"fingerprintRules":["app_server: x-required"]})).unwrap();
+        let (mut h, t) = MockHost::start(c).await;
+        h.seed();
+        h.accounts.insert(
+            "other".into(),
+            sample_runtime_account("other", "openai", "oauth"),
+        );
+        assert_eq!(
+            h.schedule(1, Some(context("curl/8")), &["acct", "other", "key"])
+                .await,
+            json!({"decision":"delegate_filtered","exclude_account_ids":["acct"]})
+        );
+        let (_, p) = h
+            .manage(
+                3,
+                "api/simulate",
+                json!({"accountId":"other","userAgent":"curl/8"}),
+            )
+            .await;
+        assert_eq!(p["effectiveAction"], "bypassed_scope");
+        let (_,p)=h.manage(5,"api/simulate",json!({"accountId":"acct","userAgent":"codex-app-server-sdk/0.179.0","customHeaders":["X-Required"]})).await;
+        assert_eq!(p["fingerprint"], true);
+        assert_eq!(p["effectiveAction"], "allowed");
+        h.observe(7, "codex-app-server/0.179.0", "acct", "generate")
+            .await;
+        h.observe(9, "codex-app-server-sdk/0.179.0", "other", "generate")
+            .await;
+        h.observe(11, REAL_WINDOWS_DESKTOP_UA, "acct", "generate")
+            .await;
+        h.observe(13, "codex-app-server/0.179.0", "key", "generate")
+            .await;
+        let s = h.overview(15).await["insights"]["session"].clone();
+        assert_eq!(s["totalChecked"], 2);
+        assert_eq!(s["fingerprints"]["samples"], 1);
+        assert_eq!(
+            s["fingerprints"]["byClient"]["app_server"],
+            json!([1, 0, 1])
+        );
+        assert_eq!(s["review"], 0);
+        h.shutdown(t).await;
+    }
+}
+#[tokio::test]
+async fn fingerprint_hit_review_is_not_a_potential_increment() {
+    let c = GuardConfig::from_value(&json!({"fingerprintMode":"enforce"})).unwrap();
+    let (mut h, t) = MockHost::start(c).await;
+    h.seed();
+    h.observe(1, "codex-app-server/0.179.0", "acct", "generate")
+        .await;
+    let s = h.overview(3).await["insights"]["session"].clone();
+    assert_eq!(s["totalDryRun"], 1);
+    assert_eq!(s["review"], 1);
+    assert_eq!(
+        s["fingerprints"]["byClient"]["app_server"],
+        json!([1, 0, 0])
+    );
     h.shutdown(t).await;
 }

@@ -88,8 +88,9 @@ pub enum HeaderExtractionError {
     DuplicateConflicting,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct HeaderSignals<'a> {
+    pub headers: &'a [MiddlewareHeader],
     pub user_agent: Option<&'a str>,
     pub originator: Option<&'a str>,
     pub version: Option<&'a str>,
@@ -103,7 +104,10 @@ impl<'a> HeaderSignals<'a> {
     /// Checks raw byte length BEFORE string allocation/sanitization.
     #[must_use]
     pub fn from_middleware_headers(headers: &'a [MiddlewareHeader]) -> Self {
-        let mut signals = Self::default();
+        let mut signals = Self {
+            headers,
+            ..Default::default()
+        };
         for h in headers {
             if h.value.is_empty()
                 || h.value.len() > MAX_HEADER_LENGTH
@@ -177,6 +181,47 @@ impl Fingerprint {
             && (!c.require_thread || self.thread)
     }
 }
+/// None means this client has no applicable requirement. Never persist header values.
+pub fn fingerprint_check(
+    signals: HeaderSignals<'_>,
+    c: &GuardConfig,
+    category: &str,
+) -> Option<bool> {
+    if c.fingerprint_mode == crate::config::FingerprintMode::Off {
+        return None;
+    }
+    let mut applies = c.require_session || c.require_thread || c.require_codex_header;
+    if !signals.fingerprint.matches(c) {
+        return Some(false);
+    }
+    for rule in &c.fingerprint_rules {
+        let mut patterns = rule.as_str();
+        if let Some((targets, rest)) = rule.split_once(':') {
+            if !targets.split(',').any(|t| t.trim() == category) {
+                continue;
+            }
+            patterns = rest;
+        }
+        applies = true;
+        if !patterns.split('|').map(str::trim).any(|pattern| {
+            signals.headers.iter().any(|h| {
+                let matched = match pattern.strip_suffix('*') {
+                    Some(prefix) => h
+                        .name
+                        .get(..prefix.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(prefix)),
+                    None => h.name.eq_ignore_ascii_case(pattern),
+                };
+                matched
+                    && h.value.len() <= MAX_HEADER_LENGTH
+                    && !h.value.iter().all(u8::is_ascii_whitespace)
+            })
+        }) {
+            return Some(false);
+        }
+    }
+    applies.then_some(true)
+}
 pub fn engine_version(ua: &str) -> Option<Version> {
     let (name, rest) = ua.trim().split_once('/')?;
     if !name.eq_ignore_ascii_case("Codex Desktop") && classify_product_name(name).is_none() {
@@ -238,7 +283,7 @@ pub fn evaluate(
         }
     }
     if config.fingerprint_mode == crate::config::FingerprintMode::Enforce
-        && !signals.fingerprint.matches(config)
+        && fingerprint_check(signals, config, r.category.as_str()) == Some(false)
     {
         r.allowed = false;
         r.reason = "missing_fingerprint";

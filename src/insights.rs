@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Mutex as Sync};
 use tokio::sync::Mutex;
-const NAMES: [&str; 10] = [
+pub(crate) const NAMES: [&str; 10] = [
     "desktop",
     "cli",
     "ide",
@@ -21,11 +21,11 @@ const NAMES: [&str; 10] = [
     "app_server",
     "mcp",
 ];
-const NS: &str = "insights4";
+const NS: &str = "insights5";
 const KEY: &str = "current";
 const MINUTE: u64 = 60_000;
-// Keep the first 28 slots stable for v0.3 imports. Last 5 are terminal header coverage.
-const WIDTH: usize = 45;
+// Keep v0.3/v0.4 counters intact. Three new counters per client begin at 45.
+const WIDTH: usize = 75;
 type Counts = [u64; WIDTH];
 fn add(to: &mut Counts, from: &Counts) {
     for (n, v) in to.iter_mut().zip(from) {
@@ -44,14 +44,15 @@ fn details(data: Counts) -> Value {
         }
         rows.insert(*name, row);
     }
+    let by_client: BTreeMap<_, _> = NAMES.iter().zip(data[45..].as_chunks::<3>().0).collect();
     let [a, d, b, r] = total;
-    json!({"totalChecked":a.saturating_add(b).saturating_add(d),"totalAllowed":a,"totalDryRun":d,"totalBlocked":b,"review":r,"clients":rows,"fingerprints":{"samples":data[40],"matched":data[41],"codex":data[42],"session":data[43],"thread":data[44]}})
+    json!({"totalChecked":a.saturating_add(b).saturating_add(d),"totalAllowed":a,"totalDryRun":d,"totalBlocked":b,"review":r,"clients":rows,"fingerprints":{"byClient":by_client,"samples":data[40],"matched":data[41],"codex":data[42],"session":data[43],"thread":data[44]}})
 }
 fn index(category: &str) -> usize {
     NAMES.iter().position(|&v| v == category).unwrap_or(6)
 }
 pub fn review(e: &AuditEvent) -> bool {
-    matches!(index(&e.category), 0..=4 | 7)
+    matches!(index(&e.category), 0..=4 | 7..=9)
         || (e.category == "unknown"
             && [&e.user_agent[..], e.originator.as_deref().unwrap_or("")]
                 .iter()
@@ -162,9 +163,14 @@ impl Series {
                 .minutes
                 .iter()
                 .map(|(k, row)| {
-                    let mut v = vec![0; WIDTH + 1];
-                    v[0] = *k;
-                    v[1..].copy_from_slice(row);
+                    // Two presence masks followed by nonzero counters in index order.
+                    let mut v = vec![*k, 0, 0];
+                    for (i, &value) in row.iter().enumerate() {
+                        if value > 0 {
+                            v[1 + i / 40] |= 1 << (i % 40);
+                            v.push(value)
+                        }
+                    }
                     v
                 })
                 .collect(),
@@ -175,7 +181,7 @@ impl TryFrom<Checkpoint> for Series {
     type Error = PluginFault;
     fn try_from(p: Checkpoint) -> Result<Self, PluginFault> {
         let len = p.total.len();
-        if len != 28 && len != WIDTH {
+        if !matches!(len, 28 | 45 | WIDTH) {
             return Err(invalid());
         }
         let mut data = Self {
@@ -185,10 +191,28 @@ impl TryFrom<Checkpoint> for Series {
         };
         data.total[..len].copy_from_slice(&p.total);
         for v in p.minutes {
-            if v.len() != len + 1 {
+            let mut row = [0; WIDTH];
+            if len == WIDTH {
+                if v.len() < 3 || v[1] >> 40 != 0 || v[2] >> 35 != 0 {
+                    return Err(invalid());
+                }
+                let mut values = v[3..].iter();
+                for (i, n) in row.iter_mut().enumerate() {
+                    if v[1 + i / 40] & (1 << (i % 40)) != 0 {
+                        *n = *values.next().ok_or_else(invalid)?;
+                    }
+                }
+                if values.next().is_some() {
+                    return Err(invalid());
+                }
+            } else if v.len() == len + 1 {
+                row[..len].copy_from_slice(&v[1..])
+            } else {
                 return Err(invalid());
             }
-            data.minutes.entry(v[0]).or_insert([0; WIDTH])[..len].copy_from_slice(&v[1..]);
+            if data.minutes.insert(v[0], row).is_some() {
+                return Err(invalid());
+            }
         }
         Ok(data)
     }
@@ -223,7 +247,10 @@ impl Archive {
         let record = state_get(host, NS, KEY).await?.record;
         self.version = record.as_ref().map(|r| r.version);
         let record = if record.is_none() {
-            state_get(host, "insights", KEY).await?.record
+            match state_get(host, "insights4", KEY).await?.record {
+                Some(r) => Some(r),
+                None => state_get(host, "insights", KEY).await?.record,
+            }
         } else {
             record
         };
@@ -300,9 +327,22 @@ impl Insights {
     fn current(&self) -> std::sync::MutexGuard<'_, Series> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
     }
-    pub fn fingerprint(&self, fp: crate::detector::Fingerprint, matched: bool) {
+    pub fn fingerprint(
+        &self,
+        fp: crate::detector::Fingerprint,
+        matched: bool,
+        category: &str,
+        extra: bool,
+    ) {
         let mut current = self.current();
         let minute = now_ms() / MINUTE;
+        for (i, hit) in [true, matched, extra].into_iter().enumerate() {
+            if hit {
+                let slot = 45 + index(category) * 3 + i;
+                current.total[slot] += 1;
+                current.minutes.entry(minute).or_insert([0; WIDTH])[slot] += 1;
+            }
+        }
         for (i, hit) in [true, matched, fp.codex, fp.session, fp.thread]
             .into_iter()
             .enumerate()
@@ -361,6 +401,11 @@ impl Insights {
         reset_audit: impl std::future::Future<Output = Result<(), PluginFault>>,
     ) -> Result<(), PluginFault> {
         let mut a = self.archive.lock().await;
+        let old = state_get(host, "insights4", KEY)
+            .await?
+            .record
+            .map(|r| r.version);
+        Archive::delete(host, "insights4", old).await?;
         let legacy = state_get(host, "insights", KEY)
             .await?
             .record

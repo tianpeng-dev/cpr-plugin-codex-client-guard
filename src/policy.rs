@@ -92,7 +92,9 @@ impl Guard {
         }
         let mut excluded = Vec::new();
         for candidate in &req.candidates {
-            if self.protected(&call.host, &candidate.account_id).await {
+            if cfg.in_scope(&candidate.account_id)
+                && self.protected(&call.host, &candidate.account_id).await
+            {
                 excluded.push(candidate.account_id.clone());
             }
         }
@@ -147,12 +149,20 @@ impl Guard {
         let Some(result) = self.inspect(ctx, &policy) else {
             return done();
         };
-        if !self.protected(&call.host, id).await {
+        if !cfg.in_scope(id) || !self.protected(&call.host, id).await {
             return done();
         }
         if cfg.fingerprint_mode != crate::config::FingerprintMode::Off {
-            let fp = HeaderSignals::from_middleware_headers(&ctx.headers).fingerprint;
-            self.store.insights().fingerprint(fp, fp.matches(cfg));
+            let signals = HeaderSignals::from_middleware_headers(&ctx.headers);
+            let category = result.category.as_str();
+            if let Some(matched) = crate::detector::fingerprint_check(signals, cfg, category) {
+                self.store.insights().fingerprint(
+                    signals.fingerprint,
+                    matched,
+                    category,
+                    result.allowed && !matched,
+                );
+            }
         }
         if result.allowed {
             self.store
