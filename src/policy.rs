@@ -87,7 +87,7 @@ impl Guard {
         let Some(result) = self.inspect(ctx, &policy) else {
             return delegate();
         };
-        if result.allowed {
+        if result.allowed || (result.reason == "unrecognized_client" && cfg.observe_unknown) {
             return delegate();
         }
         let mut excluded = Vec::new();
@@ -149,6 +149,10 @@ impl Guard {
         };
         if !self.protected(&call.host, id).await {
             return done();
+        }
+        if cfg.fingerprint_mode != crate::config::FingerprintMode::Off {
+            let fp = HeaderSignals::from_middleware_headers(&ctx.headers).fingerprint;
+            self.store.insights().fingerprint(fp, fp.matches(cfg));
         }
         if result.allowed {
             self.store

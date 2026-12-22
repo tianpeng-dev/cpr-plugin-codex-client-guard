@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::config::{DynamicRules, GuardConfig};
 
-const POLICY_NAMESPACE: &str = "policy";
+const POLICY_NAMESPACE: &str = "policy4";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -47,11 +47,34 @@ async fn read_policy(
             Some(record.version),
         ));
     }
+    let (config, rules) = inherited(host).await?;
+    Ok((config, rules, None))
+}
+
+// Keep v0.3 as the read-only baseline for restore and downgrade. Never use its CAS in v0.4.
+pub async fn inherited(host: &HostClient) -> Result<(Option<GuardConfig>, DynamicRules), String> {
+    let failure = |err: PluginFault| format!("读取继承策略失败，{}", err.message);
+    if let Some(record) = state_get(host, "policy", CURRENT_STATE_KEY)
+        .await
+        .map_err(failure)?
+        .record
+    {
+        let mut old: Policy =
+            serde_json::from_value(record.value).map_err(|_| "旧版策略格式无效")?;
+        old.config.allow_exec = old.config.allow_sdk;
+        old.config.allow_mcp = old.config.allow_cli;
+        old.config.allow_app_server = old.config.allow_cli;
+        old.config.observe_unknown = false;
+        return Ok((
+            Some(old.config.validated()?),
+            old.rules.validate_and_dedup()?,
+        ));
+    }
     // 旧规则的版本号只在旧命名空间有效
     let (rules, _) = read_document::<DynamicRules>(host, RULES_NAMESPACE)
         .await
         .map_err(failure)?;
-    Ok((None, rules.validate_and_dedup()?, None))
+    Ok((None, rules.validate_and_dedup()?))
 }
 
 pub const AUDIT_NAMESPACE: &str = "audit";
@@ -347,12 +370,7 @@ impl GuardStore {
         expected_version: u64,
     ) -> Result<RulesSnapshot, SaveRulesError> {
         let _load_guard = self.inner.rules_load_lock.lock().await;
-        let (rules, _) = read_document::<DynamicRules>(host, RULES_NAMESPACE)
-            .await
-            .map_err(SaveRulesError::Host)?;
-        let rules = rules
-            .validate_and_dedup()
-            .map_err(SaveRulesError::Validation)?;
+        let (config, rules) = inherited(host).await.map_err(SaveRulesError::Validation)?;
         let req = StateDeleteRequest {
             namespace: POLICY_NAMESPACE.into(),
             key: CURRENT_STATE_KEY.into(),
@@ -378,7 +396,7 @@ impl GuardStore {
             return Err(fault());
         }
         let mut guard = self.inner.rules.write().await;
-        guard.config = None;
+        guard.config = config;
         guard.rules = rules;
         guard.version = None;
         guard.state = RulesLoadState::Ready;

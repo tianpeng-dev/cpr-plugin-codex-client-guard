@@ -86,7 +86,7 @@ fn sample_runtime_account(
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
-    assert_eq!(parsed.version.to_string(), "0.3.0");
+    assert_eq!(parsed.version.to_string(), "0.4.0");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -348,7 +348,7 @@ fn respects_category_switches_blocklist_and_chat_completions_gate() {
     let mut cfg = GuardConfig::default();
     let rules = DynamicRules::default();
 
-    // SDK disabled by default
+    cfg.allow_sdk = false;
     let sdk = eval_headers(
         &[hdr("user-agent", "codex_sdk_ts/0.3.0")],
         "/v1/responses",
@@ -1057,6 +1057,7 @@ async fn shadow_delegates_without_lookup_and_observes_final_oauth_once() {
 async fn scheduler_filters_only_confirmed_oauth_and_skips_catalog_and_internal() {
     let (mut h, task) = MockHost::start(GuardConfig {
         dry_run: false,
+        observe_unknown: false,
         missing_context_policy: FallbackPolicy::Block,
         ..Default::default()
     })
@@ -1225,7 +1226,7 @@ async fn segmented_history_session_review_and_reset() {
     assert_eq!(o["insights"]["history"]["totalChecked"], 3);
     let saved = h.state.clone();
     let packed = saved
-        .get(&("insights".into(), "current".into()))
+        .get(&("insights4".into(), "current".into()))
         .unwrap()
         .0
         .to_string();
@@ -1268,6 +1269,156 @@ async fn downgrade_keeps_audit_and_does_not_recreate_namespace() {
     let o = h.overview(9).await;
     assert_eq!(o["audit"]["totalChecked"], 2);
     assert_eq!(o["insights"]["paused"], true);
-    assert!(!h.state.contains_key(&("insights".into(), "current".into())));
+    assert!(
+        !h.state
+            .contains_key(&("insights4".into(), "current".into()))
+    );
     h.shutdown(task).await;
+}
+
+#[test]
+fn official_variants_and_independent_switches() {
+    let mut cfg = GuardConfig::default();
+    let check = |p: &str, c: &GuardConfig| {
+        eval_headers(
+            &[hdr("user-agent", &format!("{p}/0.179.0"))],
+            "/v1/responses",
+            c,
+            &DynamicRules::default(),
+        )
+    };
+    for (name, cat) in [
+        ("codex_exec", "exec"),
+        ("codex_sdk_ts", "sdk"),
+        ("codex_python_sdk", "sdk"),
+        ("codex_vscode_copilot", "ide"),
+        ("codex_app", "desktop"),
+        ("codex_chatgpt_desktop", "desktop"),
+        ("codex_atlas", "desktop"),
+        ("codex_mcp_server", "mcp"),
+    ] {
+        let res = check(name, &cfg);
+        assert!(res.allowed, "{name}");
+        assert_eq!(res.category.as_str(), cat);
+    }
+    cfg.allow_sdk = false;
+    cfg.allow_cli = false;
+    assert!(check("codex_exec", &cfg).allowed);
+    assert!(!check("codex_sdk_ts", &cfg).allowed);
+    assert!(!check("codex-app-server-sdk", &cfg).allowed);
+    assert!(check("codex_mcp_server", &cfg).allowed);
+    cfg.allow_app_server = true;
+    cfg.allow_mcp = false;
+    assert!(check("codex-app-server", &cfg).allowed);
+    assert!(!check("codex_mcp_server", &cfg).allowed);
+}
+
+#[test]
+fn core_bounds_ignore_desktop_app_and_prerelease() {
+    let c = GuardConfig::from_value(&json!({"minCore":"0.179.0","maxCore":"0.179.0"})).unwrap();
+    let check = |v: &str| {
+        eval_headers(
+            &[
+                hdr("user-agent", &REAL_WINDOWS_DESKTOP_UA.replace("0.179.0", v)),
+                hdr("version", "26.1215.61830"),
+            ],
+            "/v1/responses",
+            &c,
+            &DynamicRules::default(),
+        )
+    };
+    assert!(check("0.179.0-alpha.5.1").allowed);
+    assert_eq!(check("0.180.0").reason, "core_too_new");
+    assert_eq!(check("0.178.0").reason, "core_too_old");
+    assert_eq!(check("invalid").reason, "core_version_missing");
+    assert!(GuardConfig::from_value(&json!({"minCore":"1.0.0","maxCore":"0.9.0"})).is_err());
+    assert!(GuardConfig::from_value(&json!({"minCore":"0.1"})).is_err());
+}
+#[test]
+fn combined_rules_are_asymmetric_and_cannot_override_conflicts() {
+    let c = GuardConfig::from_value(
+        &json!({"allowPairs":["Example | Widget/ | Tool/"],"denyPairs":["denied | badtool/"]}),
+    )
+    .unwrap();
+    let check = |o: &str, u: &str| {
+        eval_headers(
+            &[hdr("originator", o), hdr("user-agent", u)],
+            "/v1/responses",
+            &c,
+            &DynamicRules::default(),
+        )
+    };
+    assert!(check("example", "widget/2 Tool/1").allowed);
+    assert!(!check("other", "Widget/1 Tool/1").allowed);
+    assert!(!check("Example", "Widget/1").allowed);
+    assert_eq!(
+        check("denied", REAL_WINDOWS_DESKTOP_UA).reason,
+        "blocked_pair"
+    );
+    assert_eq!(
+        check("example", "Widget/1 badtool/2").reason,
+        "blocked_pair"
+    );
+    assert_eq!(
+        check(
+            "example",
+            "Widget/1 Tool/1 codex_sdk_ts/1.0.0 codex_exec/1.0.0"
+        )
+        .reason,
+        "conflicting_client_identity"
+    );
+    for v in ["| abcde", "foo|", "x|abc", "x|abcd|", "a\nb|tool"] {
+        assert!(GuardConfig::from_value(&json!({"allowPairs":[v]})).is_err())
+    }
+}
+
+#[test]
+fn header_presence_only_and_required_conjunction() {
+    let mut c =
+        GuardConfig::from_value(&json!({"requireSession":true,"requireThread":true})).unwrap();
+    let check = |c: &GuardConfig, session: &str| {
+        eval_headers(
+            &[
+                hdr("user-agent", REAL_WINDOWS_DESKTOP_UA),
+                hdr("X-Codex-Window-ID", "a"),
+                hdr("session_id", session),
+                hdr("thread-id", "b"),
+            ],
+            "/v1/responses",
+            c,
+            &DynamicRules::default(),
+        )
+    };
+    assert!(check(&c, "").allowed);
+    c.fingerprint_mode = cpr_plugin_codex_client_guard::config::FingerprintMode::Enforce;
+    assert_eq!(check(&c, " ").reason, "missing_fingerprint");
+    assert!(check(&c, "present").allowed);
+}
+#[tokio::test]
+async fn observe_unknown_and_coverage_skip_catalog_and_simulation() {
+    let (mut h, t) = MockHost::start(GuardConfig {
+        dry_run: false,
+        ..Default::default()
+    })
+    .await;
+    h.seed();
+    assert_eq!(
+        h.schedule(1, Some(context("box_chat/1")), &["acct"]).await["decision"],
+        "delegate"
+    );
+    h.observe(3, "box_chat/1", "acct", "generate").await;
+    h.observe(5, "box_chat/1", "acct", "query").await;
+    let (_, p) = h
+        .manage(
+            7,
+            "api/simulate",
+            json!({"userAgent":"codex_exec/0.179.0","codexHeader":true}),
+        )
+        .await;
+    assert_eq!(p["fingerprint"], true);
+    assert_eq!(p["effectiveAction"], "allowed");
+    let o = h.overview(9).await;
+    assert_eq!(o["insights"]["session"]["fingerprints"]["samples"], 1);
+    assert_eq!(o["audit"]["totalDryRun"], 1);
+    h.shutdown(t).await;
 }

@@ -1052,3 +1052,29 @@ dialog {
     font-size: 21px;
   }
 }
+#paired summary span {
+  font-size: 12px;
+  font-weight: 400;
+  margin-left: 8px;
+}
+#verification .grid input {
+  min-width: 0;
+}
+#verification > .setting {
+  max-width: 650px;
+}
+#verifyError:empty,
+#pairError:empty {
+  display: none;
+}
+#fpStats,
+.fpSim {
+  font-size: 13px;
+  line-height: 1.8;
+}
+.fpSim {
+  flex-wrap: wrap;
+}
+#signals[hidden] {
+  display: none;
+}

@@ -9,7 +9,15 @@
     desktop_client_disabled: "已禁用 Codex Desktop",
     cli_client_disabled: "已禁用 Codex CLI / TUI",
     ide_client_disabled: "已禁用 Codex IDE 插件",
-    sdk_client_disabled: "已禁用 Codex SDK / Exec",
+    sdk_client_disabled: "已禁用 Codex SDK",
+    exec_client_disabled: "已禁用 Exec",
+    app_server_client_disabled: "已禁用独立 App Server",
+    mcp_client_disabled: "已禁用 MCP Server",
+    core_too_old: "引擎版本过低",
+    core_too_new: "引擎版本过高",
+    core_version_missing: "未识别引擎版本",
+    blocked_pair: "命中组合禁止规则",
+    missing_fingerprint: "请求头指纹不完整",
     remote_client_disabled: "已禁用远程客户端",
     strict_version_required: "严格模式：缺少合法 SemVer 版本号",
     conflicting_client_identity: "多个客户端身份头冲突",
@@ -174,12 +182,28 @@
   };
   const clients = [
     ["allowDesktop", "Desktop", "Codex 桌面应用"],
-    ["allowCli", "CLI / TUI", "终端、App Server 和 MCP Server"],
-    ["allowIde", "IDE", "VS Code 扩展"],
+    ["allowCli", "CLI / TUI", "交互式终端"],
+    ["allowIde", "IDE", "VS Code 与 Copilot 集成"],
     ["allowRemote", "Remote", "ChatGPT 远程控制"],
-    ["allowSdk", "SDK / Exec", "SDK 与非交互式执行"],
+    ["allowExec", "Exec", "非交互式命令与自动化"],
+    ["allowSdk", "SDK", "TypeScript 与 Python"],
+    ["allowAppServer", "App Server", "独立 App Server 与其 SDK"],
+    ["allowMcp", "MCP Server", "Codex MCP 服务"],
   ];
+  const signals = [
+    ["requireCodexHeader", "Codex 标识", "x-codex- 前缀"],
+    ["requireSession", "会话标识", "session-id 或 session_id"],
+    ["requireThread", "线程标识", "thread-id 或 thread_id"],
+  ];
+  const pairKeys = ["allowPairs", "denyPairs"],
+    scalarKeys = ["fingerprintMode", "minCore", "maxCore"];
+  const fpNames = { observe: "仅观察", enforce: "按策略处理", off: "关闭" };
   const advanced = [
+    [
+      "observeUnknown",
+      "未识别客户端仅观察",
+      "记录并放行，显式禁止和身份冲突仍按策略处理",
+    ],
     ["strictMode", "严格校验版本", "要求客户端提供有效的语义化版本号"],
     [
       "allowRemoteWithoutVersion",
@@ -193,7 +217,7 @@
     ],
     ["logRejections", "记录到宿主日志", "仅发送命中原因和客户端类别"],
   ];
-  const fields = [...clients, ...advanced];
+  const fields = [...clients, ...advanced, ...signals];
   const modes = {
     off: ["已暂停", "暂停检查和记录，由 CPR 正常调度"],
     shadow: ["影子观察", "只记录，不拦截"],
@@ -238,7 +262,10 @@
     cli: "CLI / TUI",
     ide: "IDE",
     remote: "Remote",
-    sdk: "SDK / Exec",
+    sdk: "SDK",
+    exec: "Exec",
+    app_server: "App Server",
+    mcp: "MCP Server",
     custom_allowlist: "自定义放行",
     unknown: "未识别",
   };
@@ -250,6 +277,11 @@
   ];
   const labels = {
     mode: "运行模式",
+    fingerprintMode: "指纹校验",
+    minCore: "最低引擎版本",
+    maxCore: "最高引擎版本",
+    allowPairs: "组合放行",
+    denyPairs: "组合禁止",
     missingContextPolicy: "入口请求头为空",
     ...Object.fromEntries([...groups, ...fields].map(([k, n]) => [k, n])),
   };
@@ -260,7 +292,9 @@
   const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const override = () =>
     state.rulesVersion == null
-      ? "宿主初始配置"
+      ? state.legacy
+        ? "继承 v0.3 策略"
+        : "宿主初始配置"
       : "页面策略 v" + state.rulesVersion;
   async function action(work) {
     if (busy) return;
@@ -333,6 +367,8 @@
       blockedUaPrefixes: lines("blockedUaPrefixes"),
     };
     for (const [key] of fields) config[key] = $(key).checked;
+    for (const k of pairKeys) config[k] = lines(k);
+    for (const k of scalarKeys) config[k] = $(k).value.trim();
     const rules = {
       extraAllowedUaPrefixes: lines("extraAllowedUaPrefixes"),
       extraBlockedUaPrefixes: lines("extraBlockedUaPrefixes"),
@@ -348,9 +384,13 @@
       blockedUaPrefixes: c.blockedUaPrefixes,
     };
     for (const [k] of fields) result[k] = c[k];
+    for (const k of pairKeys) result[k] = c[k] || [];
+    for (const k of scalarKeys) result[k] = c[k] ?? "";
     return result;
   }
   function describe(k, v) {
+    if (k === "fingerprintMode") return fpNames[v];
+    if (k === "minCore" || k === "maxCore") return v || "不限制";
     if (k === "mode") return modes[v][0];
     if (k === "missingContextPolicy")
       return v === "block" ? "按违规处理" : "放行并告警";
@@ -439,13 +479,75 @@
       lines("staticAllow").length +
       " / 禁止 " +
       lines("blockedUaPrefixes").length;
+    const extra = [];
+    const [min, max] = ["minCore", "maxCore"].map((k) => $(k).value.trim());
+    const valid = (v) =>
+      !v ||
+      (/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(v) &&
+        v.split(".").every((x) => BigInt(x) <= 18446744073709551615n));
+    const cmp = (a, b) =>
+      a
+        .split(".")
+        .map((x, i) => BigInt(x) - BigInt(b.split(".")[i]))
+        .find((n) => n !== 0n);
+    const off = $("fingerprintMode").value === "off";
+    $("signals").hidden = off;
+    $("signalHelp").textContent = off
+      ? "关闭后不再统计新样本"
+      : "只检查请求头是否存在，不保存标识值。选中项需全部满足。";
+    const msg = ![min, max].every(valid)
+      ? "请填写三段数字，例如 0.179.0"
+      : min && max && cmp(min, max) > 0n
+        ? "最低版本不能高于最高版本"
+        : !off && !signals.some(([k]) => $(k).checked)
+          ? "请至少选择一项指纹或关闭验证"
+          : "";
+    $("verifyError").textContent = msg;
+    if (msg) extra.push(["verification", "fingerprintMode"]);
+    $("pairCount").textContent =
+      "放行 " +
+      lines("allowPairs").length +
+      " · 禁止 " +
+      lines("denyPairs").length;
+    $("pairError").textContent = "";
+    for (const k of pairKeys) {
+      const allow = k === "allowPairs";
+      const bad = lines(k).findIndex((line, i) => {
+        const [origin, ...parts] = line.split("|").map((v) => v.trim());
+        return (
+          i >= 64 ||
+          encoder.encode(line).length > 256 ||
+          /[\x00-\x1f\x7f]/.test(line) ||
+          !parts.length ||
+          parts.length > 4 ||
+          (!origin && !parts.some(Boolean)) ||
+          (allow && !origin) ||
+          parts.some(
+            (v) => (allow || v) && encoder.encode(v).length < (allow ? 4 : 2),
+          )
+        );
+      });
+      if (bad >= 0) {
+        extra.push(["lists", k]);
+        $("pairError").textContent +=
+          labels[k] + "第 " + (bad + 1) + " 条格式或长度无效 ";
+      }
+    }
     const warnings = Object.values(errors).flat().length - count;
+    count += extra.length;
     $("errors").hidden = !(count || warnings);
     $("errors").textContent = count
-      ? count + " 处前缀错误"
+      ? count + " 处配置错误"
       : warnings + " 处规则重叠";
     $("errors").className = count ? "danger quiet" : "warn quiet";
     $("errors").onclick = () => {
+      if (extra.length) {
+        const [panel, key] = extra[0];
+        showPanel(panel);
+        if (panel === "lists") $("paired").open = true;
+        $(key).focus();
+        return;
+      }
       showPanel("lists");
       const id = groups.find(([k]) =>
         errors[k].some((e) => !count || !e.warn),
@@ -479,6 +581,9 @@
   function fill(v) {
     for (const [k] of fields) $(k).checked = v[k];
     $("missingContextPolicy").value = v.missingContextPolicy;
+    for (const k of scalarKeys) $(k).value = v[k];
+    $("paired").open = !!(v.allowPairs.length + v.denyPairs.length);
+    for (const k of pairKeys) $(k).value = v[k].join("\n");
     for (const [k] of groups) $(k).value = v[k].join("\n");
     $("staticRules").open = !!(
       v.staticAllow.length + v.blockedUaPrefixes.length
@@ -619,7 +724,14 @@
           .join("、") || "无";
       p.append(
         node("strong", "允许 · " + list(true)),
-        node("p", "禁用 · " + list(false) + "，未识别且未放行的客户端也受限"),
+        node(
+          "p",
+          "禁用 · " +
+            list(false) +
+            (c.observeUnknown
+              ? "，未识别客户端仅观察"
+              : "，未识别且未放行的客户端也受限"),
+        ),
       );
       const before = values(live),
         after = values(data);
@@ -858,6 +970,25 @@
     $("distributionNote").textContent = s.totalChecked
       ? "已分类 " + format(s.totalChecked) + " 次"
       : "暂无样本";
+    const fp = s.fingerprints;
+    const percent = (v) => ((100 * v) / fp.samples).toFixed(1) + "%";
+    $("fpStats").textContent =
+      "请求头指纹 · " +
+      fpNames[state.config.fingerprintMode] +
+      " · " +
+      rangeName() +
+      " · " +
+      (fp?.samples
+        ? format(fp.samples) +
+          " 次完成事件 · 满足当时规则 " +
+          percent(fp.matched) +
+          " · Codex " +
+          percent(fp.codex) +
+          " · 会话 " +
+          percent(fp.session) +
+          " · 线程 " +
+          percent(fp.thread)
+        : "暂无样本");
     const rows = $("breakdown");
     rows.replaceChildren();
     const table = node("table"),
@@ -1039,6 +1170,7 @@
       applyTheme(event.detail?.theme ?? getHost().theme),
     );
     clients.forEach((item) => addSwitch("access", item));
+    signals.forEach((item) => addSwitch("signals", item));
     advanced.forEach((item) => addSwitch("checks", item));
     for (const b of all("[data-panel]"))
       b.onclick = () => showPanel(b.dataset.panel);
@@ -1111,8 +1243,8 @@
     $("restore").onclick = () => {
       const next = mode(state.initialConfig);
       confirmAction(
-        "恢复宿主配置？",
-        "将永久删除本页保存的策略并丢弃草稿，恢复宿主配置和原有前缀规则。恢复后为" +
+        "恢复继承策略？",
+        "将永久删除本页保存的策略并丢弃草稿，恢复继承策略和原有前缀规则。恢复后为" +
           modes[next][0] +
           "，" +
           modes[next][1] +
@@ -1126,7 +1258,7 @@
             Object.assign(state, reply);
             render();
             back();
-            notify("已恢复宿主配置");
+            notify("已恢复继承策略");
           }),
       );
     };
@@ -1162,8 +1294,8 @@
       );
     $("downgrade").onclick = () =>
       confirmAction(
-        "准备回退到 v0.2.0？",
-        "仅在降级前执行。将删除已持久化的分类和时段统计并暂停写入至重启，累计审计、明细和策略保留。随后请停用实例再回退版本",
+        "准备回退到 v0.3.0？",
+        "请先在高级设置恢复继承策略。此操作会清除新版分类和时段统计，累计审计和命中明细保留。随后立即停用实例并回退。",
         "移除新版统计",
         () =>
           action(async () => {
@@ -1171,7 +1303,21 @@
             await refresh();
           }),
       );
-    const labels = ["Desktop", "CLI", "TUI", "Remote", "SDK", "裸 UA", "curl"];
+    PRESETS.exec = {
+      ...PRESETS.cli,
+      ua: "codex_exec/0.179.0",
+      originator: "codex_exec",
+    };
+    const labels = [
+      "Desktop",
+      "CLI",
+      "TUI",
+      "Remote",
+      "SDK",
+      "裸 UA",
+      "curl",
+      "Exec",
+    ];
     Object.values(PRESETS).forEach((example, index) => {
       const item = node("button", labels[index]);
       item.onclick = () => {
@@ -1188,6 +1334,8 @@
       action(async () => {
         const body = {};
         for (const key of Object.keys(PRESETS.cli)) body[key] = $(key).value;
+        for (const k of ["codexHeader", "sessionHeader", "threadHeader"])
+          body[k] = $(k).checked;
         body.userAgent = body.ua;
         body.xClientName = body.xclient;
         delete body.ua;
@@ -1199,6 +1347,12 @@
           reply.scopeReason,
           r.clientName,
           r.version,
+          reply.core && "Core " + reply.core,
+          reply.fingerprint == null
+            ? ""
+            : reply.fingerprint
+              ? "指纹完整"
+              : "指纹不完整",
           REASON_LABELS[r.reason],
         ]
           .filter(Boolean)

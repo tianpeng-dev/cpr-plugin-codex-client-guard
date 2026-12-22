@@ -145,7 +145,9 @@ async fn route(
                 .restore_policy(&call.host, payload.expected_version)
                 .await
                 .map_err(save_error)?;
-            json_reply(&json!({"config":config,"rules":saved.rules,"rulesVersion":saved.version}))
+            json_reply(
+                &json!({"config":saved.config.as_ref().unwrap_or(config),"rules":saved.rules,"rulesVersion":saved.version}),
+            )
         }
         ("POST", "api/rules") => update_rules(config, store, &call).await,
         ("POST", "api/rules/reload") => reload_rules(store, &call).await,
@@ -154,6 +156,11 @@ async fn route(
                 != Some(json!({"confirm":true}))
             {
                 return Err(ApiError::invalid("请确认移除分类统计"));
+            }
+            if store.get_rules(&call.host).await.version.is_some() {
+                return Err(ApiError::invalid(
+                    "请先在高级设置中恢复继承策略，再准备回退",
+                ));
             }
             store.insights().prepare_downgrade(&call.host).await?;
             json_reply(&json!({"paused":true}))
@@ -170,10 +177,14 @@ async fn overview(
     call: &TypedCall<ManagementRequest>,
 ) -> ApiResult {
     let rules = store.get_rules(&call.host).await;
+    let initial = crate::state_store::inherited(&call.host)
+        .await
+        .map_err(ApiError::invalid)?
+        .0;
     let audit = store.snapshot_audit(&call.host).await;
     let health = store.health_metrics().await;
     json_reply(&json!({
-        "config": rules.config.as_ref().unwrap_or(config), "initialConfig":config,
+        "config": rules.config.as_ref().unwrap_or(config), "initialConfig":initial.as_ref().unwrap_or(config),"legacy":initial.is_some(),
         "rules": rules.rules,
         "rulesVersion": rules.version,
         "rulesLoadState": rules.load_state,
@@ -295,6 +306,12 @@ struct SimulatePayload {
     version: String,
     #[serde(default)]
     x_client_name: String,
+    #[serde(default)]
+    codex_header: bool,
+    #[serde(default)]
+    session_header: bool,
+    #[serde(default)]
+    thread_header: bool,
     #[serde(default = "default_endpoint")]
     endpoint: String,
 }
@@ -362,6 +379,18 @@ async fn simulate(
             value: payload.x_client_name.as_bytes().to_vec(),
         });
     }
+    for (present, name) in [
+        (payload.codex_header, "x-codex-window-id"),
+        (payload.session_header, "session-id"),
+        (payload.thread_header, "thread-id"),
+    ] {
+        if present {
+            synthetic_headers.push(MiddlewareHeader {
+                name: name.into(),
+                value: vec![b'1'],
+            });
+        }
+    }
     let signals = HeaderSignals::from_middleware_headers(&synthetic_headers);
 
     let mut result = evaluate(
@@ -399,6 +428,8 @@ async fn simulate(
         ("bypassed_context", "入口请求头为空，放行并告警")
     } else if result.allowed {
         ("allowed", "命中允许规则")
+    } else if result.reason == "unrecognized_client" && config.observe_unknown {
+        ("dry_run", "未识别客户端仅记录并放行")
     } else if config.dry_run {
         ("dry_run", "影子模式：记录违规但放行")
     } else {
@@ -408,6 +439,8 @@ async fn simulate(
     json_reply(&json!({
         "effectiveAction": effective_action,
         "scopeReason": scope_reason,
+        "core":crate::detector::engine_version(&payload.user_agent).map(|v|v.to_string()),
+        "fingerprint":(config.fingerprint_mode!=crate::config::FingerprintMode::Off).then(||signals.fingerprint.matches(config)),
         "result": result,
     }))
 }

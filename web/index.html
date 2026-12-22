@@ -138,6 +138,7 @@
         <section class="panel tools" id="tools">
           <details id="diagnostics">
             <summary>运行诊断 <span id="health"></span></summary>
+            <p id="fpStats"></p>
             <dl id="stats" class="stats"></dl>
             <p id="healthNote"></p>
             <details id="maintenance">
@@ -188,6 +189,16 @@
               ><label>version<input id="version" /></label>
               <label>x-client-name<input id="xclient" /></label>
             </div>
+            <div class="actions fpSim">
+              <span>模拟请求头</span
+              ><label class="auto"
+                ><input type="checkbox" id="codexHeader" />Codex</label
+              ><label class="auto"
+                ><input type="checkbox" id="sessionHeader" />会话</label
+              ><label class="auto"
+                ><input type="checkbox" id="threadHeader" />线程</label
+              >
+            </div>
             <div class="result">
               <button id="test">测试判定</button><output id="result"></output>
             </div>
@@ -219,8 +230,9 @@
         <div class="panel">
           <nav aria-label="策略分区">
             <button data-panel="access">客户端</button
-            ><button data-panel="lists">UA 前缀</button
-            ><button data-panel="advanced">高级设置</button>
+            ><button data-panel="lists">名单</button
+            ><button data-panel="verification">验证</button
+            ><button data-panel="advanced">高级</button>
           </nav>
           <div id="access" class="switchGrid"></div>
           <div id="lists" hidden>
@@ -244,6 +256,34 @@
                 ></textarea>
               </label>
             </div>
+            <details id="paired">
+              <summary>组合规则 <span id="pairCount"></span></summary>
+              <p>
+                每行填写 Originator | UA 片段 | 其他片段，最多 4
+                个片段，忽略大小写。禁止规则优先。
+              </p>
+              <div class="grid">
+                <label
+                  >组合放行<small
+                    >来源完全一致，且所有片段都匹配。每段至少 4 字节。</small
+                  ><textarea
+                    id="allowPairs"
+                    rows="3"
+                    placeholder="MyTool | MyTool/"
+                  ></textarea>
+                </label>
+                <label
+                  >组合禁止<small
+                    >来源或任一片段匹配。可留空一侧，片段至少 2 字节。</small
+                  ><textarea
+                    id="denyPairs"
+                    rows="3"
+                    placeholder="Example | Example/"
+                  ></textarea>
+                </label>
+              </div>
+              <p id="pairError" class="danger" role="alert"></p>
+            </details>
             <details id="staticRules">
               <summary id="staticTitle">静态前缀</summary>
               <p>初始化时从宿主继承，与上方名单一起生效</p>
@@ -257,6 +297,39 @@
               </div>
             </details>
           </div>
+          <div id="verification" hidden>
+            <label class="setting"
+              ><span
+                >请求头指纹<small
+                  >仅观察时统计覆盖率。按策略处理时，缺少选中项计为违规。</small
+                ></span
+              ><select id="fingerprintMode">
+                <option value="observe">仅观察</option>
+                <option value="enforce">按策略处理</option>
+                <option value="off">关闭</option>
+              </select></label
+            >
+            <div id="signals" class="switchGrid"></div>
+            <p id="signalHelp"></p>
+            <div class="grid">
+              <label
+                >最低 Core 版本<input
+                  id="minCore"
+                  placeholder="不限制"
+                  maxlength="48"
+              /></label>
+              <label
+                >最高 Core 版本<input
+                  id="maxCore"
+                  placeholder="不限制"
+                  maxlength="48"
+              /></label>
+            </div>
+            <p>
+              填写三段数字，含边界。预发布版按基础版本比较。设置范围后，已识别客户端缺少引擎版本也会命中。身份冲突始终优先于放行名单。
+            </p>
+            <p id="verifyError" class="danger" role="alert"></p>
+          </div>
           <div id="advanced" hidden>
             <div id="checks" class="switchGrid"></div>
             <label class="setting"
@@ -268,7 +341,7 @@
                 <option value="block">按违规处理</option>
               </select>
             </label>
-            <button id="restore" class="quiet" hidden>恢复宿主配置</button>
+            <button id="restore" class="quiet" hidden>恢复继承策略</button>
           </div>
         </div>
         <div class="panel tools" id="draftSim"></div>

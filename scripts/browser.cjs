@@ -4,7 +4,7 @@ const { pathToFileURL } = require("node:url");
 const { resolve } = require("node:path");
 const assert = require("node:assert/strict");
 const manifest = require("../plugin.json");
-const config = { dryRun: true };
+const config = { dryRun: true, minCore: "", maxCore: "" };
 for (const [key, option] of Object.entries(
   manifest.configurationSchema.properties,
 )) {
@@ -59,6 +59,7 @@ for (const [key, option] of Object.entries(
       day: sample,
       history: sample,
     };
+    data.config = { ...config, allowSdk: false };
     data.reviewFlags = [true, ...Array(8).fill(false)];
     await page.exposeFunction("bridgeTest", ({ method, path, body }) => {
       let result = data,
@@ -153,7 +154,22 @@ for (const [key, option] of Object.entries(
       );
     }
     await click("#edit");
+    assert(await page.isChecked("#allowExec"));
+    assert(!(await page.isChecked("#allowAppServer")));
     await click("#allowSdk");
+    await click("[data-panel=verification]");
+    await page.fill("#minCore", "0.181.0");
+    await page.fill("#maxCore", "0.179.0");
+    assert(await page.isDisabled("#save"));
+    await page.fill("#minCore", "0.177.0");
+    await click("#requireSession");
+    await click("[data-panel=lists]");
+    await click("#paired summary");
+    await page.fill("#allowPairs", "Example |");
+    assert(await page.isDisabled("#save"));
+    await page.fill("#allowPairs", "Example | Example/");
+    await page.fill("#denyPairs", "Deny | Deny/");
+    assert(await page.isEnabled("#save"));
     await click("#toolsSim summary");
     await click("#test");
     await page.getByText(/草稿已测试/).waitFor();
@@ -185,9 +201,12 @@ for (const [key, option] of Object.entries(
     await click("#save");
     await ready();
     assert.equal(data.config.allowSdk, true);
+    assert.equal(data.config.minCore, "0.177.0");
+    assert.equal(data.config.requireSession, true);
+    assert.deepEqual(data.config.allowPairs, ["Example | Example/"]);
     assert.deepEqual(data.rules.extraAllowedUaPrefixes, ["Local/"]);
     await click("#edit");
-    await click('[value="enforce"]');
+    await click('[name=mode][value="enforce"]');
     await click("#save");
     assert.match(await page.innerText("#assessment"), /待复核 1/);
     await click("#no");
@@ -212,7 +231,7 @@ for (const [key, option] of Object.entries(
     await page.getByText("合并到草稿", { exact: true }).click();
     assert.equal(await page.inputValue("#extraAllowedUaPrefixes"), "Mine/");
     assert(!(await page.isChecked("#allowRemote")));
-    assert(await page.isChecked('[value="enforce"]'));
+    assert(await page.isChecked('[name=mode][value="enforce"]'));
     await click("#cancel");
     await click("#yes");
     await ready();
@@ -246,8 +265,14 @@ for (const [key, option] of Object.entries(
       el.style.setProperty("--plugin-viewport-height", "1200px");
       window.dispatchEvent(new Event("resize"));
     });
-    await inside.locator("html[data-double-frame]").waitFor({ state: "attached" });
-    assert(await inside.locator("#edit").evaluate((el) => el.getBoundingClientRect().right <= 358));
+    await inside
+      .locator("html[data-double-frame]")
+      .waitFor({ state: "attached" });
+    assert(
+      await inside
+        .locator("#edit")
+        .evaluate((el) => el.getBoundingClientRect().right <= 358),
+    );
     assert.deepEqual(errors, []);
     console.log("Chrome checks passed");
   } finally {

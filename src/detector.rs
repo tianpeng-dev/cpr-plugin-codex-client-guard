@@ -9,18 +9,11 @@ const MAX_VERSION_LENGTH: usize = 64;
 const MAX_SANITISED_UA_BYTES: usize = 180;
 const MAX_SANITISED_ORIGINATOR_BYTES: usize = 120;
 
-const CLI_PRODUCTS: &[&str] = &[
-    "codex_cli_rs",
-    "codex-cli",
-    "codex-tui",
-    "codex-app-server",
-    "codex-app-server-sdk",
-    "codex_mcp_server",
-];
+const CLI_PRODUCTS: &[&str] = &["codex_cli_rs", "codex-cli", "codex-tui"];
 
-const IDE_PRODUCTS: &[&str] = &["codex_vscode"];
+const IDE_PRODUCTS: &[&str] = &["codex_vscode", "codex_vscode_copilot"];
 
-const SDK_PRODUCTS: &[&str] = &["codex_exec", "codex_sdk_ts", "codex_python_sdk"];
+const SDK_PRODUCTS: &[&str] = &["codex_sdk_ts", "codex_python_sdk"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +22,9 @@ pub enum ClientCategory {
     Cli,
     Ide,
     Sdk,
+    Exec,
+    AppServer,
+    Mcp,
     Remote,
     CustomAllowlist,
     Unknown,
@@ -41,6 +37,9 @@ impl ClientCategory {
             Self::Desktop => "desktop",
             Self::Cli => "cli",
             Self::Ide => "ide",
+            Self::Exec => "exec",
+            Self::Mcp => "mcp",
+            Self::AppServer => "app_server",
             Self::Sdk => "sdk",
             Self::Remote => "remote",
             Self::CustomAllowlist => "custom_allowlist",
@@ -95,6 +94,7 @@ pub struct HeaderSignals<'a> {
     pub originator: Option<&'a str>,
     pub version: Option<&'a str>,
     pub x_client_name: Option<&'a str>,
+    pub fingerprint: Fingerprint,
     pub extraction_error: Option<HeaderExtractionError>,
 }
 
@@ -104,6 +104,18 @@ impl<'a> HeaderSignals<'a> {
     #[must_use]
     pub fn from_middleware_headers(headers: &'a [MiddlewareHeader]) -> Self {
         let mut signals = Self::default();
+        for h in headers {
+            if h.value.is_empty()
+                || h.value.len() > MAX_HEADER_LENGTH
+                || h.value.iter().all(u8::is_ascii_whitespace)
+            {
+                continue;
+            }
+            let name = h.name.to_ascii_lowercase();
+            signals.fingerprint.codex |= name.starts_with("x-codex-") && name.len() > 8;
+            signals.fingerprint.session |= matches!(name.as_str(), "session-id" | "session_id");
+            signals.fingerprint.thread |= matches!(name.as_str(), "thread-id" | "thread_id");
+        }
         for (target, slot) in [
             ("user-agent", &mut signals.user_agent),
             ("originator", &mut signals.originator),
@@ -152,10 +164,92 @@ fn extract_single_header<'a>(
     Ok(found)
 }
 
+#[derive(Clone, Copy, Default, Debug, Serialize)]
+pub struct Fingerprint {
+    pub codex: bool,
+    pub session: bool,
+    pub thread: bool,
+}
+impl Fingerprint {
+    pub fn matches(self, c: &GuardConfig) -> bool {
+        (!c.require_codex_header || self.codex)
+            && (!c.require_session || self.session)
+            && (!c.require_thread || self.thread)
+    }
+}
+pub fn engine_version(ua: &str) -> Option<Version> {
+    let (name, rest) = ua.trim().split_once('/')?;
+    if !name.eq_ignore_ascii_case("Codex Desktop") && classify_product_name(name).is_none() {
+        return None;
+    }
+    let mut v = Version::parse(rest.split([' ', '(']).next()?).ok()?;
+    v.pre = semver::Prerelease::EMPTY;
+    v.build = semver::BuildMetadata::EMPTY;
+    Some(v)
+}
+fn pair_match(signals: HeaderSignals<'_>, rules: &[String], allow: bool) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+    let ua = signals.user_agent.unwrap_or_default().to_ascii_lowercase();
+    rules.iter().any(|rule| {
+        let mut parts = rule.split('|').map(str::trim);
+        let want = parts.next().unwrap_or_default();
+        let matched = !want.is_empty()
+            && signals
+                .originator
+                .is_some_and(|s| s.eq_ignore_ascii_case(want));
+        let mut markers = parts.map(|s| !s.is_empty() && ua.contains(&s.to_ascii_lowercase()));
+        if allow {
+            matched && markers.clone().next().is_some() && markers.all(|x| x)
+        } else {
+            matched || markers.any(|x| x)
+        }
+    })
+}
+pub fn evaluate(
+    signals: HeaderSignals<'_>,
+    endpoint: &str,
+    config: &GuardConfig,
+    dynamic_rules: &DynamicRules,
+) -> InspectionResult {
+    let mut r = identify(signals, endpoint, config, dynamic_rules);
+    if !r.allowed {
+        return r;
+    }
+    if r.category != ClientCategory::CustomAllowlist
+        && (!config.min_core.is_empty() || !config.max_core.is_empty())
+    {
+        let core = signals.user_agent.and_then(engine_version);
+        let why = match core {
+            None => Some("core_version_missing"),
+            Some(v) if Version::parse(&config.min_core).is_ok_and(|min| v < min) => {
+                Some("core_too_old")
+            }
+            Some(v) if Version::parse(&config.max_core).is_ok_and(|max| v > max) => {
+                Some("core_too_new")
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            r.allowed = false;
+            r.reason = why;
+            return r;
+        }
+    }
+    if config.fingerprint_mode == crate::config::FingerprintMode::Enforce
+        && !signals.fingerprint.matches(config)
+    {
+        r.allowed = false;
+        r.reason = "missing_fingerprint";
+    }
+    r
+}
+
 /// Evaluate whether a request should be allowed based purely on headers & endpoint.
 /// Never touches or requires the request body.
 #[must_use]
-pub fn evaluate(
+fn identify(
     signals: HeaderSignals<'_>,
     endpoint: &str,
     config: &GuardConfig,
@@ -215,6 +309,16 @@ pub fn evaluate(
         Some(HeaderExtractionError::TooLong) | None => {}
     }
 
+    if pair_match(signals, &config.deny_pairs, false) {
+        return InspectionResult::reject(
+            ClientCategory::Unknown,
+            None,
+            None,
+            "blocked_pair",
+            sanitized_ua,
+            sanitized_originator,
+        );
+    }
     // 1. Explicit blocklist always wins.
     if let Some(ua) = signals.user_agent {
         let ua_trimmed = ua.trim();
@@ -262,7 +366,8 @@ pub fn evaluate(
             // 3. Custom UA prefix allowlist (static config + management page dynamic rules).
             if let Some(ua) = signals.user_agent {
                 let ua_trimmed = ua.trim();
-                if matches_any_prefix(ua_trimmed, &config.extra_allowed_ua_prefixes)
+                if pair_match(signals, &config.allow_pairs, true)
+                    || matches_any_prefix(ua_trimmed, &config.extra_allowed_ua_prefixes)
                     || matches_any_prefix(ua_trimmed, &dynamic_rules.extra_allowed_ua_prefixes)
                 {
                     return InspectionResult {
@@ -293,6 +398,9 @@ pub fn evaluate(
         ClientCategory::Desktop => config.allow_desktop,
         ClientCategory::Cli => config.allow_cli,
         ClientCategory::Ide => config.allow_ide,
+        ClientCategory::Exec => config.allow_exec,
+        ClientCategory::Mcp => config.allow_mcp,
+        ClientCategory::AppServer => config.allow_app_server,
         ClientCategory::Sdk => config.allow_sdk,
         ClientCategory::Remote => config.allow_remote,
         ClientCategory::CustomAllowlist => true,
@@ -382,7 +490,9 @@ fn detect_codex_client(signals: HeaderSignals<'_>) -> DetectionOutcome {
     });
 
     // Desktop family check (mirrors CPR `gateway-api/src/data_plane/auth.rs:208-246`).
-    let is_desktop_family = matches!(hint_cat, Some(ClientCategory::Desktop)) || ua_has_desktop;
+    let is_desktop_family = (matches!(hint_cat, Some(ClientCategory::Desktop))
+        && !matches!(ua_core, Some((ClientCategory::Desktop, _, _))))
+        || ua_has_desktop;
     if is_desktop_family {
         let trailing = ua.and_then(user_agent_trailing_client);
         let trailing_is_tui =
@@ -564,6 +674,28 @@ fn classify_hint_category(value: &str) -> Option<ClientCategory> {
 }
 
 fn classify_product_name(name: &str) -> Option<(ClientCategory, &'static str)> {
+    {
+        let known = "codex_exec";
+        if name.eq_ignore_ascii_case(known) {
+            return Some((ClientCategory::Exec, known));
+        }
+    }
+    {
+        let known = "codex_mcp_server";
+        if name.eq_ignore_ascii_case(known) {
+            return Some((ClientCategory::Mcp, known));
+        }
+    }
+    for known in ["codex-app-server", "codex-app-server-sdk"] {
+        if name.eq_ignore_ascii_case(known) {
+            return Some((ClientCategory::AppServer, known));
+        }
+    }
+    for known in ["codex_app", "codex_chatgpt_desktop", "codex_atlas"] {
+        if name.eq_ignore_ascii_case(known) {
+            return Some((ClientCategory::Desktop, known));
+        }
+    }
     for &known in CLI_PRODUCTS {
         if name.eq_ignore_ascii_case(known) {
             return Some((ClientCategory::Cli, known));
@@ -683,6 +815,9 @@ fn category_disabled_reason(category: ClientCategory) -> &'static str {
         ClientCategory::Desktop => "desktop_client_disabled",
         ClientCategory::Cli => "cli_client_disabled",
         ClientCategory::Ide => "ide_client_disabled",
+        ClientCategory::Exec => "exec_client_disabled",
+        ClientCategory::Mcp => "mcp_client_disabled",
+        ClientCategory::AppServer => "app_server_client_disabled",
         ClientCategory::Sdk => "sdk_client_disabled",
         ClientCategory::Remote => "remote_client_disabled",
         ClientCategory::CustomAllowlist | ClientCategory::Unknown => "unrecognized_client",

@@ -1,6 +1,15 @@
 //! 校验护盾参数和客户端规则
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FingerprintMode {
+    Off,
+    #[default]
+    Observe,
+    Enforce,
+}
+
 pub const TARGET_PROVIDER_OPENAI: &str = "openai";
 pub const MAX_RULE_ITEMS: usize = 64;
 pub const MAX_RULE_LENGTH: usize = 128;
@@ -29,6 +38,18 @@ pub struct GuardConfig {
     pub allow_cli: bool,
     pub allow_ide: bool,
     pub allow_sdk: bool,
+    pub allow_exec: bool,
+    pub allow_app_server: bool,
+    pub allow_mcp: bool,
+    pub observe_unknown: bool,
+    pub require_codex_header: bool,
+    pub require_session: bool,
+    pub require_thread: bool,
+    pub fingerprint_mode: FingerprintMode,
+    pub min_core: String,
+    pub max_core: String,
+    pub allow_pairs: Vec<String>,
+    pub deny_pairs: Vec<String>,
     pub allow_remote: bool,
     pub strict_mode: bool,
     pub allow_remote_without_version: bool,
@@ -60,7 +81,19 @@ impl Default for GuardConfig {
             allow_desktop: true,
             allow_cli: true,
             allow_ide: true,
-            allow_sdk: false,
+            allow_sdk: true,
+            allow_exec: true,
+            allow_app_server: false,
+            allow_mcp: true,
+            observe_unknown: true,
+            require_codex_header: true,
+            require_session: false,
+            require_thread: false,
+            fingerprint_mode: FingerprintMode::default(),
+            min_core: String::default(),
+            max_core: String::default(),
+            allow_pairs: Vec::default(),
+            deny_pairs: Vec::default(),
             allow_remote: true,
             strict_mode: false,
             allow_remote_without_version: false,
@@ -94,6 +127,44 @@ impl GuardConfig {
         config.extra_allowed_ua_prefixes =
             validate_allow_prefixes(&config.extra_allowed_ua_prefixes)?;
         config.blocked_ua_prefixes = validate_block_prefixes(&config.blocked_ua_prefixes)?;
+        let bounds = [&config.min_core, &config.max_core].map(|s| {
+            if s.is_empty() {
+                return Ok(None);
+            }
+            let v = semver::Version::parse(s).map_err(|_| "引擎版本请填写主.次.修订号")?;
+            if s.len() > 48 || !v.pre.is_empty() || !v.build.is_empty() {
+                return Err("引擎版本请填写主.次.修订号");
+            }
+            Ok(Some(v))
+        });
+        let [min, max] = bounds;
+        if let (Some(a), Some(b)) = (min?, max?)
+            && a > b
+        {
+            return Err("最低引擎版本不能高于最高版本".into());
+        }
+        for (rules, allow) in [(&config.allow_pairs, true), (&config.deny_pairs, false)] {
+            if rules.len() > MAX_RULE_ITEMS {
+                return Err("每组组合规则最多 64 条".into());
+            }
+            for (i, line) in rules.iter().enumerate() {
+                let parts: Vec<_> = line.split('|').map(str::trim).collect();
+                if line.len() > 256
+                    || line.chars().any(char::is_control)
+                    || parts.len() < 2
+                    || parts.len() > 5
+                    || (allow && (parts[0].is_empty() || parts[1..].iter().any(|p| p.len() < 4)))
+                    || parts.iter().all(|p| p.is_empty())
+                    || parts[1..].iter().any(|p| !p.is_empty() && p.len() < 2)
+                {
+                    return Err(format!(
+                        "组合{}规则第 {} 行格式无效",
+                        if allow { "放行" } else { "禁止" },
+                        i + 1
+                    ));
+                }
+            }
+        }
         Ok(config)
     }
 

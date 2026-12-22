@@ -3,7 +3,7 @@
   "name": "codex-client-guard",
   "displayName": "Codex 客户端护盾",
   "publisher": "tianpeng",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "按客户端特征保护 OpenAI OAuth 账号，支持请求完成审计与账号调度过滤",
   "license": "Apache-2.0",
   "author": "tianpeng-dev",
@@ -56,21 +56,21 @@
       },
       "allowCli": {
         "type": "boolean",
-        "title": "允许 Codex CLI / TUI / App Server",
-        "description": "放行 codex_cli_rs、codex-cli、codex-tui、codex-app-server、codex-app-server-sdk、codex_mcp_server 等官方 CLI 客户端",
+        "title": "允许 CLI / TUI",
+        "description": "交互式命令行与终端",
         "default": true
       },
       "allowIde": {
         "type": "boolean",
         "title": "允许 Codex IDE 插件（VSCode）",
-        "description": "放行 codex_vscode 官方 IDE 扩展",
+        "description": "VS Code 和 Copilot 集成",
         "default": true
       },
       "allowSdk": {
         "type": "boolean",
-        "title": "允许 Codex SDK / Exec",
-        "description": "放行 codex_exec、codex_sdk_ts、codex_python_sdk；默认关闭以减少脚本批处理调用风险",
-        "default": false
+        "title": "允许官方 SDK",
+        "description": "TypeScript 和 Python SDK",
+        "default": true
       },
       "allowRemote": {
         "type": "boolean",
@@ -170,6 +170,85 @@
         ],
         "title": "账号类型未知策略（已废弃，v0.1.1 起忽略，仅为兼容旧配置保留）",
         "description": "v0.1.1 起账号类型无法确认时始终告警放行，避免误伤 API Key 上游"
+      },
+      "allowExec": {
+        "type": "boolean",
+        "title": "允许 Exec 自动化执行",
+        "default": true
+      },
+      "allowAppServer": {
+        "type": "boolean",
+        "title": "允许独立 App Server 集成",
+        "default": false
+      },
+      "allowMcp": {
+        "type": "boolean",
+        "title": "允许 MCP Server",
+        "default": true
+      },
+      "observeUnknown": {
+        "type": "boolean",
+        "title": "未识别客户端仅观察",
+        "default": true
+      },
+      "requireCodexHeader": {
+        "type": "boolean",
+        "title": "检查 Codex 请求头",
+        "default": true
+      },
+      "requireSession": {
+        "type": "boolean",
+        "title": "检查会话标识",
+        "default": false
+      },
+      "requireThread": {
+        "type": "boolean",
+        "title": "检查线程标识",
+        "default": false
+      },
+      "fingerprintMode": {
+        "type": "string",
+        "title": "引擎指纹",
+        "enum": [
+          "observe",
+          "enforce",
+          "off"
+        ],
+        "default": "observe"
+      },
+      "minCore": {
+        "type": "string",
+        "title": "最低引擎版本",
+        "maxLength": 48
+      },
+      "maxCore": {
+        "type": "string",
+        "title": "最高引擎版本",
+        "maxLength": 48
+      },
+      "allowPairs": {
+        "type": "array",
+        "title": "组合放行规则",
+        "description": "每行 Originator | UA 片段 | 其他片段，放行需全部命中，禁止任一命中",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "maxItems": 64,
+        "default": []
+      },
+      "denyPairs": {
+        "type": "array",
+        "title": "组合禁止规则",
+        "description": "每行 Originator | UA 片段 | 其他片段，放行需全部命中，禁止任一命中",
+        "items": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "maxItems": 64,
+        "default": []
       }
     },
     "additionalProperties": false,
@@ -644,6 +723,247 @@
                 "minimum": 0
               },
               "maxItems": 29
+            },
+            "maxItems": 1440
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 1,
+      "maximumBytes": 262144,
+      "maximumValueBytes": 262144,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "policy4",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "config",
+          "rules"
+        ],
+        "properties": {
+          "config": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              },
+              "dryRun": {
+                "type": "boolean"
+              },
+              "missingContextPolicy": {
+                "type": "string",
+                "enum": [
+                  "allow_and_warn",
+                  "block"
+                ]
+              },
+              "allowDesktop": {
+                "type": "boolean"
+              },
+              "allowCli": {
+                "type": "boolean"
+              },
+              "allowIde": {
+                "type": "boolean"
+              },
+              "allowSdk": {
+                "type": "boolean"
+              },
+              "allowRemote": {
+                "type": "boolean"
+              },
+              "strictMode": {
+                "type": "boolean"
+              },
+              "allowRemoteWithoutVersion": {
+                "type": "boolean"
+              },
+              "blockChatCompletions": {
+                "type": "boolean"
+              },
+              "extraAllowedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 128
+                }
+              },
+              "blockedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 128
+                }
+              },
+              "logRejections": {
+                "type": "boolean"
+              },
+              "allowExec": {
+                "type": "boolean"
+              },
+              "allowAppServer": {
+                "type": "boolean"
+              },
+              "allowMcp": {
+                "type": "boolean"
+              },
+              "observeUnknown": {
+                "type": "boolean"
+              },
+              "requireCodexHeader": {
+                "type": "boolean"
+              },
+              "requireSession": {
+                "type": "boolean"
+              },
+              "requireThread": {
+                "type": "boolean"
+              },
+              "fingerprintMode": {
+                "type": "string",
+                "enum": [
+                  "observe",
+                  "enforce",
+                  "off"
+                ]
+              },
+              "minCore": {
+                "type": "string",
+                "maxLength": 48
+              },
+              "maxCore": {
+                "type": "string",
+                "maxLength": 48
+              },
+              "allowPairs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "maxItems": 64
+              },
+              "denyPairs": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                },
+                "maxItems": 64
+              }
+            },
+            "required": [
+              "enabled",
+              "dryRun",
+              "missingContextPolicy",
+              "allowDesktop",
+              "allowCli",
+              "allowIde",
+              "allowSdk",
+              "allowRemote",
+              "strictMode",
+              "allowRemoteWithoutVersion",
+              "blockChatCompletions",
+              "extraAllowedUaPrefixes",
+              "blockedUaPrefixes",
+              "logRejections",
+              "allowExec",
+              "allowAppServer",
+              "allowMcp",
+              "observeUnknown",
+              "requireCodexHeader",
+              "requireSession",
+              "requireThread",
+              "fingerprintMode",
+              "minCore",
+              "maxCore",
+              "allowPairs",
+              "denyPairs"
+            ],
+            "additionalProperties": false
+          },
+          "rules": {
+            "type": "object",
+            "required": [
+              "extraAllowedUaPrefixes",
+              "extraBlockedUaPrefixes"
+            ],
+            "properties": {
+              "extraAllowedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 4,
+                  "maxLength": 128
+                }
+              },
+              "extraBlockedUaPrefixes": {
+                "type": "array",
+                "maxItems": 64,
+                "items": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 128
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "maximumRecords": 1,
+      "maximumBytes": 196608,
+      "maximumValueBytes": 196608,
+      "migratesFrom": []
+    },
+    {
+      "namespace": "insights4",
+      "schemaVersion": 1,
+      "schema": {
+        "type": "object",
+        "required": [
+          "start",
+          "last",
+          "total",
+          "minutes"
+        ],
+        "properties": {
+          "start": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "last": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "total": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "maxItems": 45
+          },
+          "minutes": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "maxItems": 46
             },
             "maxItems": 1440
           }
