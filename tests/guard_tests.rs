@@ -165,8 +165,10 @@ fn blocks_unknown_third_party_clients() {
 
 #[test]
 fn strict_mode_rejects_bare_spoofed_ua_without_semver() {
-    let mut cfg = GuardConfig::default();
-    cfg.strict_mode = true;
+    let cfg = GuardConfig {
+        strict_mode: true,
+        ..Default::default()
+    };
     let rules = DynamicRules::default();
 
     let spoof = evaluate(
@@ -240,8 +242,10 @@ fn blocklist_overrides_allowlist_and_official_clients() {
 
 #[test]
 fn blocks_chat_completions_when_enabled() {
-    let mut cfg = GuardConfig::default();
-    cfg.block_chat_completions = true;
+    let cfg = GuardConfig {
+        block_chat_completions: true,
+        ..Default::default()
+    };
     let rules = DynamicRules::default();
 
     let res = evaluate(
