@@ -89,20 +89,11 @@ impl Default for AuditMemory {
     }
 }
 
+#[derive(Default)]
 struct RulesMemory {
     hydrated: bool,
     version: Option<u64>,
     rules: DynamicRules,
-}
-
-impl Default for RulesMemory {
-    fn default() -> Self {
-        Self {
-            hydrated: false,
-            version: None,
-            rules: DynamicRules::default(),
-        }
-    }
 }
 
 /// Manages in-memory fast reads plus persisted `host.state` backing for audit & dynamic rules.
