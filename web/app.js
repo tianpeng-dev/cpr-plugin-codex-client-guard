@@ -475,8 +475,12 @@
       renderKeys();
       button.textContent = "加载更多";
       button.hidden = !cursor;
+      $("simMore").hidden = !cursor;
+      $("simMore").textContent = "加载更多 Key";
     } catch {
       button.textContent = "加载失败，点击重试";
+      $("simMore").hidden = false;
+      $("simMore").textContent = "重试加载 Key";
     } finally {
       loading = false;
       button.disabled = false;
@@ -574,6 +578,9 @@
     const ids = lines("clientKeyIds"),
       scoped = $("keyScope").value !== "all";
     $("selection").hidden = !scoped;
+    $("missingContextPolicy").closest("label").hidden = scoped;
+    $("allowRemoteWithoutVersion").closest("label").hidden =
+      !$("strictMode").checked || !$("allowRemote").checked;
     $("selectedCount").textContent = "已选 " + new Set(ids).size + " 个";
     const scopeError =
       scoped && !ids.length
@@ -714,6 +721,8 @@
     for (const [k] of groups) $(k).value = v[k].join("\n");
     $("searchKeys").value = "";
     renderKeys();
+    $("staticRules").hidden =
+      !v.staticAllow.length && !v.blockedUaPrefixes.length;
     $("staticRules").open = !!(
       v.staticAllow.length + v.blockedUaPrefixes.length
     );
@@ -897,6 +906,142 @@
     });
   }
   const selected = () => state.insights?.[range] || {};
+  // Join public IDs to the current CPR directory in the management UI only.
+  // A missing or unavailable name must never hide the audit or change attribution.
+  let auditNames = new Map();
+  const auditId = (r) =>
+    /^key_[0-9a-f]{32}$/i.test(r.clientKeyId || "") ? r.clientKeyId : "";
+  const shortId = (id) => (id ? "…" + id.slice(-8) : "");
+  const keyLabel = (id) =>
+    id
+      ? (auditNames.get(id)?.name || "Key") + " · " + shortId(id)
+      : "未记录 Key";
+  async function refreshNames(rows) {
+    const wanted = new Set(rows.map(auditId).filter(Boolean)),
+      next = new Map(),
+      seen = new Set();
+    let cursor = null;
+    try {
+      while (wanted.size && !seen.has(cursor) && seen.size < 20) {
+        seen.add(cursor);
+        const page = await post("keys", { cursor });
+        for (const k of page.keys) if (wanted.delete(k.id)) next.set(k.id, k);
+        cursor = page.nextCursor;
+        if (!cursor) break;
+      }
+    } catch {
+      /* IDs remain available during directory failures. */
+    }
+    auditNames = next;
+  }
+  function keyFilter(events) {
+    const select = $("auditKey"),
+      prior = select.value,
+      counts = new Map();
+    for (const r of events) {
+      const id = auditId(r) || "missing";
+      counts.set(id, (counts.get(id) || 0) + 1);
+    }
+    select.replaceChildren(new Option("全部 Key", ""));
+    for (const [id, n] of [...counts].sort((a, b) => b[1] - a[1])) {
+      select.add(
+        new Option(keyLabel(id === "missing" ? "" : id) + "（" + n + "）", id),
+      );
+    }
+    if (prior && !counts.has(prior))
+      select.add(
+        new Option(keyLabel(prior === "missing" ? "" : prior) + "（0）", prior),
+      );
+    select.value = prior;
+    select.hidden = !counts.size && !prior;
+  }
+  function showDetails(r, more) {
+    const d = r.evidence,
+      id = auditId(r),
+      label = auditNames.get(id);
+    const info = node("dl", null, "facts");
+    function field(title, value, wide = false) {
+      if (value == null || value === "") return;
+      const cell = node("div", null, wide ? "full" : "");
+      cell.append(node("dt", title), node("dd", String(value)));
+      info.append(cell);
+    }
+    field(
+      "客户端 Key",
+      label
+        ? (label.name || "未命名") + (label.enabled ? "" : " · 已停用")
+        : id
+          ? "名称不可用"
+          : "未记录",
+    );
+    field("Key ID", id);
+    field("来源", r.originator || "未声明");
+    field("客户端", names[r.category] || "未识别");
+    field("模型", r.model);
+    field("接口", [d?.method, r.endpoint].filter(Boolean).join(" "));
+    field("上游渠道", r.provider);
+    field("上游账号 ID", r.accountId);
+    field(
+      "判定阶段",
+      r.transport === "scheduling"
+        ? "调度阶段"
+        : r.transport === "observation"
+          ? "请求完成"
+          : r.transport,
+    );
+    if (d) {
+      const outcome = {
+        succeeded: "成功",
+        failed: "失败",
+        rejected: "拒绝",
+        cancelled: "取消",
+        incomplete: "未完成",
+      };
+      field(
+        "宿主结果",
+        [outcome[d.outcome], d.status ? "HTTP " + d.status : ""]
+          .filter(Boolean)
+          .join(" · "),
+      );
+      field("上游尝试次数", d.attemptCount);
+      field("调度轮次索引", d.attemptIndex);
+      field("Core 版本", d.core);
+      field(
+        "命中时策略",
+        (d.policyVersion == null ? "继承配置" : "页面 v" + d.policyVersion) +
+          " · " +
+          (d.dryRun ? "影子观察" : "正式拦截"),
+      );
+      if (d.fingerprint != null) {
+        field("指纹要求", d.fingerprint ? "满足" : "未满足");
+        field(
+          "已见标识",
+          ["codex", "session", "thread"]
+            .filter((k) => d.signals?.[k])
+            .map(
+              (k) => ({ codex: "Codex", session: "会话", thread: "线程" })[k],
+            )
+            .join("、") || "无",
+        );
+      }
+      field("请求 ID", d.requestId, true);
+    }
+    field("User-Agent", r.userAgent || "未提供", true);
+    more.append(info);
+    const actions = node("div", null, "actions");
+    if (id) {
+      const b = node("button", "只看此 Key", "quiet");
+      b.onclick = () => {
+        resetFilters();
+        $("auditKey").value = id;
+        renderAudit();
+        $("recordHeading").focus();
+      };
+      actions.append(b);
+    }
+    more.append(actions);
+    return actions;
+  }
   const inRange = () => {
     const i = state.insights,
       cutoff =
@@ -906,7 +1051,11 @@
             ? i.start
             : Math.max(i.since, i.dayStart);
     return state.audit.recent
-      .map((r, n) => ({ ...r, review: state.reviewFlags?.[n] ?? false }))
+      .map((r, n) => ({
+        ...r,
+        evidence: state.auditDetails?.[n],
+        review: state.reviewFlags?.[n] ?? false,
+      }))
       .filter((r) => r.timestampMs >= cutoff);
   };
   function filtersOpen(open) {
@@ -914,7 +1063,8 @@
     $("toggleFilters").setAttribute("aria-expanded", String(open));
   }
   function resetFilters() {
-    for (const k of ["filter", "category", "reason", "search"]) $(k).value = "";
+    for (const k of ["auditKey", "filter", "category", "reason", "search"])
+      $(k).value = "";
     $("onlyReview").checked = false;
     page = 0;
   }
@@ -933,19 +1083,32 @@
       category = $("category").value,
       q = $("search").value.trim().toLowerCase(),
       review = $("onlyReview").checked;
-    const matches = inRange().filter(
+    const events = inRange();
+    keyFilter(events);
+    const key = $("auditKey").value;
+    const matches = events.filter(
       (r) =>
+        (!key || (auditId(r) || "missing") === key) &&
         (!filter || r.action === filter) &&
         (!category || r.category === category) &&
         (!review || r.review) &&
-        (!q || r.userAgent.toLowerCase().includes(q)),
+        (!q ||
+          [
+            r.userAgent,
+            r.originator,
+            r.model,
+            r.endpoint,
+            auditId(r),
+            auditNames.get(auditId(r))?.name,
+            r.evidence?.requestId,
+          ].some((s) => s?.toLowerCase().includes(q))),
     );
     const counts = new Map();
     for (const row of matches)
       counts.set(row.reason, (counts.get(row.reason) || 0) + 1);
     const reason = $("reason").value,
       rows = matches.filter((r) => !reason || r.reason === reason);
-    const filtering = filter || category || q || reason || review;
+    const filtering = key || filter || category || q || reason || review;
     $("toggleFilters").textContent = filtering ? "已筛选" : "筛选";
     $("reasons").replaceChildren();
     $("reasons").hidden = !matches.length;
@@ -1013,42 +1176,58 @@
     for (const r of rows.slice(page * pageSize, (page + 1) * pageSize)) {
       const wrap = node("details", null, "event"),
         head = node("summary");
-      wrap.dataset.key = [r.timestampMs, r.reason, r.category, r.action].join(
-        "/",
-      );
+      wrap.dataset.key = [
+        r.timestampMs,
+        auditId(r),
+        r.evidence?.requestId,
+        r.reason,
+        r.category,
+        r.action,
+      ].join("/");
       wrap.open = expanded.has(wrap.dataset.key);
+      const id = auditId(r),
+        caller = node("span", null, "caller"),
+        reason = node("span", null, "why");
+      const name = node(
+        "strong",
+        id ? auditNames.get(id)?.name || "Key" : "未记录 Key",
+      );
+      name.title = keyLabel(id);
+      caller.append(name);
+      if (id) caller.append(node("small", shortId(id)));
+      const reasonText =
+        (r.review ? "待复核 · " : "") + (REASON_LABELS[r.reason] || r.reason);
+      const secondary = [
+        r.originator || (r.category !== "unknown" && names[r.category]),
+        r.model,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      reason.append(node("span", reasonText));
+      if (secondary) reason.append(node("small", secondary));
       head.append(
         node(
           "span",
-          r.action === "blocked" ? "策略拒绝" : "影子命中",
+          r.action === "blocked"
+            ? "策略拒绝"
+            : r.evidence?.observeOnly
+              ? "仅观察"
+              : "影子命中",
           r.action === "blocked" ? "danger" : "warn",
         ),
-        node(
-          "span",
-          (r.review ? "待复核 · " : "") +
-            (r.category === "unknown" || !r.category
-              ? ""
-              : (names[r.category] || r.category) + " · ") +
-            (REASON_LABELS[r.reason] || r.reason),
-        ),
-        node("span", r.model || "—", "model"),
+        caller,
+        reason,
         node("time", stamp(r.timestampMs)),
       );
       const more = node("div", null, "details");
-      more.append(
-        node("code", r.userAgent || "未提供 User-Agent"),
-        node(
-          "p",
-          [
-            r.endpoint,
-            r.originator,
-            r.clientKeyId && "Key " + r.clientKeyId,
-            r.accountId && "上游 " + r.accountId,
-          ]
-            .filter(Boolean)
-            .join(" · "),
-        ),
-      );
+      if (r.evidence?.observeOnly)
+        more.append(
+          node(
+            "p",
+            "命中时已开启“未识别客户端仅观察”，该规则在正式模式下也放行。",
+          ),
+        );
+      const actions = showDetails(r, more);
       const prefix = suggestSafePrefix(r.userAgent);
       if (
         prefix &&
@@ -1057,7 +1236,7 @@
       ) {
         const add = node("button", "添加到放行草稿", "quiet");
         add.onclick = () => edit(prefix);
-        more.append(add);
+        actions.append(add);
       }
       wrap.append(head, more);
       target.append(wrap);
@@ -1268,6 +1447,7 @@
   async function refresh() {
     const next = await apiRequest("GET", "api/overview");
     if (!next.insights) range = "history";
+    await refreshNames(next.audit.recent);
     if (state?.rulesVersion !== next.rulesVersion) $("result").textContent = "";
     state = next;
     received = Date.now();
@@ -1324,7 +1504,7 @@
     advanced.forEach((item) => addSwitch("checks", item));
     for (const b of all("[data-panel]"))
       b.onclick = () => showPanel(b.dataset.panel);
-    $("loadKeys").onclick = loadKeys;
+    $("simMore").onclick = $("loadKeys").onclick = loadKeys;
     $("toolsSim").ontoggle = () => {
       if ($("toolsSim").open && !loaded) loadKeys();
     };
@@ -1361,7 +1541,14 @@
         }
       };
     $("toggleFilters").onclick = () => filtersOpen($("filters").hidden);
-    for (const key of ["filter", "category", "reason", "search", "onlyReview"])
+    for (const key of [
+      "auditKey",
+      "filter",
+      "category",
+      "reason",
+      "search",
+      "onlyReview",
+    ])
       $(key).oninput = () => {
         if (state) {
           page = 0;

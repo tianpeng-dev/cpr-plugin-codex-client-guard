@@ -86,7 +86,7 @@ fn sample_runtime_account(
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
     assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
-    assert_eq!(parsed.version.to_string(), "0.5.1");
+    assert_eq!(parsed.version.to_string(), "0.5.2");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -1657,4 +1657,136 @@ async fn fingerprint_hit_review_is_not_a_potential_increment() {
         json!([1, 0, 0])
     );
     h.shutdown(t).await;
+}
+
+#[test]
+fn all_client_switch_combinations_are_independent() {
+    let clients = [
+        ("allowDesktop", REAL_WINDOWS_DESKTOP_UA, "desktop"),
+        ("allowCli", "codex_cli_rs/0.179.0", "cli"),
+        ("allowIde", "codex_vscode/0.179.0", "ide"),
+        ("allowSdk", "codex_python_sdk/0.179.0", "sdk"),
+        ("allowExec", "codex_exec/0.179.0", "exec"),
+        (
+            "allowAppServer",
+            "codex-app-server-sdk/0.179.0",
+            "app_server",
+        ),
+        ("allowMcp", "codex_mcp_server/0.179.0", "mcp"),
+        (
+            "allowRemote",
+            "Codex Desktop/0.179.0 (Windows; x86_64) unknown (codex_chatgpt_ios_remote; 1.2.3)",
+            "remote",
+        ),
+    ];
+    for mask in 0..256 {
+        let mut c = json!({});
+        for (i, (key, _, _)) in clients.iter().enumerate() {
+            c[key] = json!(mask & (1 << i) != 0)
+        }
+        let cfg = GuardConfig::from_value(&c).unwrap();
+        for (key, ua, category) in clients {
+            let r = eval_headers(
+                &[hdr("user-agent", ua)],
+                "/v1/responses",
+                &cfg,
+                &DynamicRules::default(),
+            );
+            assert_eq!(r.category.as_str(), category, "{key}/{mask}");
+            assert_eq!(r.allowed, c[key], "{key}/{mask}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn persisted_settings_agree_with_simulation_and_schedule() {
+    let (mut h, t) = MockHost::start(GuardConfig::default()).await;
+    h.seed();
+    let cli = "codex_cli_rs/0.179.0";
+    let remote = "codex_chatgpt_ios_remote";
+    for (i,(patch,ua,origin,path,expected)) in [
+      (json!({"enabled":false}),"tool/8","","/v1/responses","bypassed_disabled"),
+      (json!({"dryRun":true}),"tool/8","","/v1/responses","dry_run"),
+      (json!({"observeUnknown":true}),"tool/8","","/v1/responses","dry_run"),
+      (json!({}),"tool/8","","/v1/responses","blocked"),
+      (json!({"blockChatCompletions":true}),cli,"","/v1/chat/completions","blocked"),
+      (json!({"blockChatCompletions":false}),cli,"","/v1/chat/completions","allowed"),
+      (json!({"blockChatCompletions":true}),"tool/8","","/v1/models?client_version=0.179.0","bypassed_query"),
+      (json!({"strictMode":true}),"","codex_cli_rs","/v1/responses","blocked"),
+      (json!({"strictMode":true}),"",remote,"/v1/responses","blocked"),
+      (json!({"strictMode":true,"allowRemoteWithoutVersion":true}),"",remote,"/v1/responses","allowed"),
+      (json!({"strictMode":true,"allowRemoteWithoutVersion":true,"allowRemote":false}),"",remote,"/v1/responses","blocked"),
+      (json!({"allowCli":false,"extraAllowedUaPrefixes":["codex_cli_rs/"]}),cli,"","/v1/responses","blocked"),
+      (json!({"allowPairs":["vendor | tool/"]}),"tool/8","vendor","/v1/responses","allowed"),
+      (json!({"allowPairs":["vendor | tool/"],"denyPairs":["other | tool/"]}),"tool/8","vendor","/v1/responses","blocked"),
+      (json!({"blockedUaPrefixes":["codex_cli_rs/"],"observeUnknown":true}),cli,"","/v1/responses","blocked"),
+      (json!({"minCore":"0.179.0","maxCore":"0.179.0"}),cli,"","/v1/responses","allowed"),
+      (json!({"minCore":"0.180.0"}),cli,"","/v1/responses","blocked"),
+      (json!({"maxCore":"0.178.0"}),cli,"","/v1/responses","blocked"),
+      (json!({"fingerprintMode":"observe","requireThread":true}),cli,"","/v1/responses","allowed"),
+      (json!({"fingerprintMode":"off","requireThread":true}),cli,"","/v1/responses","allowed"),
+      (json!({"fingerprintMode":"enforce","requireThread":true}),cli,"","/v1/responses","blocked"),
+      (json!({"fingerprintMode":"enforce","requireCodexHeader":false,"fingerprintRules":["cli: x-demo-*"]}),cli,"","/v1/responses","blocked"),
+      (json!({"fingerprintMode":"enforce","requireCodexHeader":false,"fingerprintRules":["sdk: x-demo-*"]}),cli,"","/v1/responses","allowed"),
+      (json!({"missingContextPolicy":"allow_and_warn"}),"","","/v1/responses","bypassed_context"),
+      (json!({"missingContextPolicy":"block"}),"","","/v1/responses","blocked"),
+    ].into_iter().enumerate(){
+        let id=1+(i as u64)*8;
+        let before=h.overview(id).await;
+        let mut c=serde_json::to_value(GuardConfig{dry_run:false,observe_unknown:false,log_rejections:false,..Default::default()}).unwrap();
+        c.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+        assert_eq!(h.save(id+2,json!({"config":c,"rules":DynamicRules::default(),"expectedVersion":before["rulesVersion"]})).await,200,"{patch}");
+        let (status,sim)=h.manage(id+4,"api/simulate",json!({"userAgent":ua,"originator":origin,"endpoint":path})).await;
+        assert_eq!(status,200,"{sim}");
+        assert_eq!(sim["effectiveAction"],expected,"{patch} {sim}");
+        let mut headers=vec![];
+        if !ua.is_empty(){headers.push(hdr("user-agent",ua))}
+        if !origin.is_empty(){headers.push(hdr("originator",origin))}
+        let mut ctx=request_context(headers);ctx.uri=path.into();
+        let decision=h.schedule(id+6,Some(ctx),&["acct"]).await;
+        assert_eq!(decision["decision"],if expected=="blocked"{"reject"}else{"delegate"},"{patch}");
+    }
+    assert_eq!(h.log_calls, 0);
+    h.shutdown(t).await;
+}
+
+#[tokio::test]
+async fn audit_attributes_all_key_denials_and_never_records_auth_values() {
+    let (mut h, t) = MockHost::start(GuardConfig {
+        dry_run: false,
+        observe_unknown: false,
+        ..Default::default()
+    })
+    .await;
+    h.seed();
+    let denied = Some(request_context(vec![
+        hdr("user-agent", "tool/2"),
+        hdr("authorization", "Bearer local-a"),
+    ]));
+    assert_eq!(h.schedule(1, denied, &["acct"]).await["decision"], "reject");
+    h.observe_key(3, "tool/2", "acct", "generate", Some(KEY_B))
+        .await;
+    let o = h.overview(5).await;
+    assert_eq!(o["audit"]["recent"][0]["clientKeyId"], KEY_B);
+    assert_eq!(o["audit"]["recent"][1]["clientKeyId"], KEY_A);
+    assert_eq!(o["auditDetails"][0]["attemptCount"], 2);
+    assert_eq!(o["auditDetails"][0]["outcome"], "succeeded");
+    assert_eq!(o["auditDetails"][1]["requestId"], "r1");
+    assert!(!o.to_string().contains("Bearer local-a"));
+    assert_eq!(
+        h.schedule(7, Some(context("tool/2")), &["acct"]).await["decision"],
+        "reject"
+    );
+    let o = h.overview(9).await;
+    assert_eq!(o["audit"]["recent"][0]["clientKeyId"], "");
+    assert_eq!(o["health"]["unresolvedKeyCount"], 1);
+    let saved = h.state.clone();
+    assert!(!format!("{saved:?}").contains("Bearer local-a"));
+    h.shutdown(t).await;
+    let (mut h, t) = MockHost::start(GuardConfig::default()).await;
+    h.state = saved;
+    let restored = h.overview(1).await;
+    assert_eq!(restored["audit"], o["audit"]);
+    assert_eq!(restored["auditDetails"], json!([null, null, null]));
+    h.shutdown(t).await
 }

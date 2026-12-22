@@ -126,6 +126,10 @@ pub enum AuditAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AuditEvent {
+    // Keep in-process diagnostics on the corresponding event. The durable audit
+    // schema stays compatible, and older rows never inherit a later request's data.
+    #[serde(skip)]
+    pub details: Option<serde_json::Value>,
     pub timestamp_ms: u64,
     pub action: AuditAction,
     pub reason: String,

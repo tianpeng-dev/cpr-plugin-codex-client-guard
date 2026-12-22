@@ -28,7 +28,7 @@ pub(crate) fn catalog(path: &str) -> bool {
     matches!(path, "/v1/models" | "/v1/usage") || path.starts_with("/v1/models/")
 }
 // SDK v7 omits the client ID from AccountScheduleRequest. Only for a would-be
-// denial under a selective policy, resolve it via CPR's local verification RPC.
+// denial, resolve it via CPR's local verification RPC.
 // Never store the credential or trust caller-supplied identity labels.
 async fn caller_id(host: &HostClient, ctx: &RequestContext) -> Option<String> {
     let mut auth = ctx
@@ -48,6 +48,26 @@ async fn caller_id(host: &HostClient, ctx: &RequestContext) -> Option<String> {
     crate::config::key_id(&verified.client_key_id).then_some(verified.client_key_id)
 }
 
+fn evidence(
+    ctx: &RequestContext,
+    cfg: &GuardConfig,
+    result: &InspectionResult,
+    version: Option<u64>,
+    request_id: &str,
+) -> serde_json::Value {
+    let signals = HeaderSignals::from_middleware_headers(&ctx.headers);
+    let fp = crate::detector::fingerprint_check(signals, cfg, result.category.as_str());
+    json!({
+        "requestId":truncate_utf8(request_id,128),
+        "policyVersion":version,
+        "method":truncate_utf8(&ctx.method,16),
+        "fingerprint":fp,
+        "signals":fp.map(|_|signals.fingerprint),
+        "core":signals.user_agent.and_then(crate::detector::engine_version).map(|v|v.to_string()),
+        "observeOnly": result.reason=="unrecognized_client" && cfg.observe_unknown,
+        "dryRun":cfg.dry_run,
+    })
+}
 impl Guard {
     async fn protected(&self, host: &HostClient, id: &str) -> bool {
         let kind = AccountClassifier
@@ -137,11 +157,28 @@ impl Guard {
                 exclude_account_ids: excluded,
             }));
         }
+        // With all keys in scope resolve attribution only for a final denial.
+        // A lookup failure must never turn a denial into an allow decision.
+        if cfg.key_scope == crate::config::KeyScope::All {
+            if let Ok(Some(id)) = tokio::time::timeout(
+                std::time::Duration::from_millis(25),
+                caller_id(&call.host, ctx),
+            )
+            .await
+            {
+                client_key_id = id
+            } else {
+                self.store.record_unresolved_key()
+            }
+        }
+        let mut details = evidence(ctx, cfg, &result, policy.version, &req.request_id);
+        details["attemptIndex"] = json!(req.attempt_index);
         self.flag(
             &call.host,
             cfg,
             &result,
             AuditEvent {
+                details: Some(details),
                 timestamp_ms: now_ms(),
                 action: AuditAction::Blocked,
                 category: result.category.as_str().into(),
@@ -210,11 +247,16 @@ impl Guard {
                 .await;
         } else {
             // 终态观察不能拒绝已完成的请求，跨策略变更的命中也只记为观察
+            let mut details = evidence(ctx, cfg, &result, policy.version, &event.request_id);
+            details["outcome"] = json!(event.terminal.outcome);
+            details["status"] = json!(event.terminal.client_status_code);
+            details["attemptCount"] = json!(event.terminal.attempt_count);
             self.flag(
                 &call.host,
                 cfg,
                 &result,
                 AuditEvent {
+                    details: Some(details),
                     timestamp_ms: now_ms(),
                     action: AuditAction::DryRun,
                     category: result.category.as_str().into(),

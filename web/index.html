@@ -98,7 +98,9 @@
           <header class="bar">
             <h2 tabindex="-1" id="recordHeading">命中记录</h2>
             <div class="actions">
-              <select id="filter" aria-label="筛选命中记录">
+              <select id="auditKey" aria-label="按客户端 Key 筛选">
+                <option value="">全部 Key</option></select
+              ><select id="filter" aria-label="筛选命中记录">
                 <option value="">全部记录</option>
                 <option value="dry_run">影子命中</option>
                 <option value="blocked">策略拒绝</option>
@@ -122,8 +124,8 @@
             </select>
             <input
               id="search"
-              placeholder="搜索 User-Agent"
-              aria-label="搜索 User-Agent"
+              placeholder="搜索 Key、来源、模型、请求 ID 或 UA"
+              aria-label="搜索 Key、来源、模型、请求 ID 或 UA"
               maxlength="256"
             />
             <label class="auto"
@@ -174,6 +176,7 @@
                   <option value="">未指定</option>
                 </select></label
               >
+              <button id="simMore" class="link" hidden>加载更多 Key</button>
               <label
                 >额外指纹头<input
                   id="simHeaders"
@@ -396,7 +399,9 @@
             <div id="checks" class="switchGrid"></div>
             <label class="setting"
               ><span
-                >入口请求头为空<small>内部任务和未知账号始终放行</small></span
+                >入口请求头为空<small
+                  >仅全部 Key 可拦截，内部任务和未知账号放行</small
+                ></span
               >
               <select id="missingContextPolicy">
                 <option value="allow_and_warn">放行并告警</option>

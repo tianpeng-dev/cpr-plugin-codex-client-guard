@@ -224,7 +224,7 @@ async fn overview(
         "rulesVersion": rules.version,
         "rulesLoadState": rules.load_state,
         "rulesLastError": rules.last_error,
-        "audit": audit,"insights":store.insights().snapshot(&call.host).await,"reviewFlags":audit.recent.iter().map(crate::insights::review).collect::<Vec<_>>(),
+        "audit": audit, "auditDetails":audit.recent.iter().map(|r| &r.details).collect::<Vec<_>>(),"insights":store.insights().snapshot(&call.host).await,"reviewFlags":audit.recent.iter().map(crate::insights::review).collect::<Vec<_>>(),
         "health": health,
     }))
 }
@@ -317,7 +317,7 @@ async fn clear_audit(store: &GuardStore, call: &TypedCall<ManagementRequest>) ->
     let audit = store.clear_audit(&call.host).await?;
     let health = store.health_metrics().await;
     json_reply(&json!({
-        "audit": audit,"insights":store.insights().snapshot(&call.host).await,"reviewFlags":audit.recent.iter().map(crate::insights::review).collect::<Vec<_>>(),
+        "audit": audit, "auditDetails":audit.recent.iter().map(|r| &r.details).collect::<Vec<_>>(),"insights":store.insights().snapshot(&call.host).await,"reviewFlags":audit.recent.iter().map(crate::insights::review).collect::<Vec<_>>(),
         "health": health,
     }))
 }
@@ -487,7 +487,8 @@ async fn simulate(
     } else if !config.in_scope(payload.client_key_id.trim()) {
         ("bypassed_scope", "客户端 Key 不在保护范围内")
     } else if synthetic_headers.is_empty()
-        && config.missing_context_policy == crate::config::FallbackPolicy::AllowAndWarn
+        && (config.key_scope != crate::config::KeyScope::All
+            || config.missing_context_policy == crate::config::FallbackPolicy::AllowAndWarn)
     {
         ("bypassed_context", "入口请求头为空，放行并告警")
     } else if result.allowed {

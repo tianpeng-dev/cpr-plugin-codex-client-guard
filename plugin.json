@@ -3,7 +3,7 @@
   "name": "codex-client-guard",
   "displayName": "Codex 客户端护盾",
   "publisher": "tianpeng",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "按客户端特征保护 OpenAI OAuth 账号，支持请求完成审计与账号调度过滤",
   "license": "Apache-2.0",
   "author": "tianpeng-dev",

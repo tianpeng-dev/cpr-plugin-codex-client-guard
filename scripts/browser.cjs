@@ -65,25 +65,61 @@ for (const [key, option] of Object.entries(
       day: sample,
       history: sample,
     };
+    const demoKey = "key_" + "a".repeat(32),
+      otherKey = "key_" + "b".repeat(32),
+      deletedKey = "key_" + "c".repeat(32);
+    data.audit.recent.forEach((r, i) =>
+      Object.assign(r, {
+        clientKeyId: [demoKey, otherKey, deletedKey, null][i % 4],
+        model: "gpt-test",
+        endpoint: "/v1/responses",
+        transport: "observation",
+        originator: "box_chat",
+        timestampMs: r.timestampMs - i,
+      }),
+    );
+    data.auditDetails = data.audit.recent.map((_, i) =>
+      i === 3
+        ? null
+        : {
+            requestId: "request-" + i,
+            outcome: "succeeded",
+            attemptCount: 2,
+            status: 200,
+            method: "POST",
+            observeOnly: true,
+            dryRun: true,
+            fingerprint: true,
+            signals: { codex: true, thread: true },
+          },
+    );
     data.config = { ...config, allowSdk: false };
     data.reviewFlags = [true, ...Array(8).fill(false)];
     await page.exposeFunction("bridgeTest", ({ method, path, body }) => {
       let result = data,
         status = 200;
       if (path === "api/keys")
-        return {
-          status,
-          result: {
-            keys: [
-              {
-                id: "key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                name: "Demo",
-                enabled: true,
+        return JSON.parse(body).cursor === "page2"
+          ? {
+              status,
+              result: {
+                keys: [{ id: otherKey, name: "Second", enabled: false }],
+                nextCursor: null,
               },
-            ],
-            nextCursor: null,
-          },
-        };
+            }
+          : {
+              status,
+              result: {
+                keys: [
+                  {
+                    id: "key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    name: "Demo",
+                    enabled: true,
+                  },
+                ],
+                nextCursor: "page2",
+              },
+            };
       if (path === "api/policy") {
         const update = JSON.parse(body);
         if (update.expectedVersion !== data.rulesVersion) {
@@ -149,12 +185,44 @@ for (const [key, option] of Object.entries(
       ready = async () => page.locator("#edit:enabled").waitFor();
     await ready();
     assert.equal(await page.locator(".event").count(), 8);
+    assert.match(await page.locator(".caller").first().innerText(), /Demo/);
+    assert.match(await page.locator(".caller").nth(1).innerText(), /Second/);
+    assert.match(await page.locator(".caller").nth(2).innerText(), /cccccccc/);
+    assert.match(await page.locator(".caller").nth(3).innerText(), /未记录/);
+    await page.locator(".event summary").first().click();
+    const details = await page.locator(".facts").first().innerText();
+    for (const value of [
+      demoKey,
+      "request-0",
+      "HTTP 200",
+      "上游尝试次数",
+      "指纹要求",
+      "box_chat",
+      "gpt-test",
+    ])
+      assert(details.includes(value), value);
+    await page.getByText("只看此 Key", { exact: true }).first().click();
+    assert.equal(await page.locator(".event").count(), 3);
+    await page.selectOption("#auditKey", otherKey);
+    assert.equal(await page.locator(".event").count(), 2);
+    await page.selectOption("#auditKey", "");
+    const opened = page.locator(".event[open] summary");
+    if (await opened.count()) await opened.first().click();
     await page.getByText("下一页").click();
     assert.equal(await page.locator(".event").count(), 1);
     assert.equal(await page.locator(".details b").count(), 0);
     await click("#reviewAlert");
     assert.equal(await page.locator(".event").count(), 1);
     await click("#resetFilters");
+    for (const [term, n] of [
+      ["second", 2],
+      ["request-2", 1],
+      ["cccccccc", 2],
+      ["box_chat", 8],
+    ]) {
+      await page.fill("#search", term);
+      assert.equal(await page.locator(".event").count(), n);
+    }
     await page.fill("#search", "missing");
     assert.equal(await page.locator(".event").count(), 0);
     await click("#resetFilters");
@@ -164,6 +232,13 @@ for (const [key, option] of Object.entries(
     await click("#resetFilters");
     for (const width of [320, 360, 390, 640, 768, 980]) {
       await page.setViewportSize({ width, height: 740 });
+      await page.locator(".event summary").first().click();
+      assert(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
+      await page.locator(".event summary").first().click();
       assert(
         await page.evaluate(
           () =>
@@ -174,14 +249,19 @@ for (const [key, option] of Object.entries(
       );
     }
     await click("#edit");
+    assert(await page.isHidden("#staticRules"));
     assert(await page.isChecked("#allowExec"));
     assert(await page.isChecked("#allowAppServer"));
     await click("#allowSdk");
     await click("[data-panel=keys]");
     await page.selectOption("#keyScope", "include");
     assert(await page.isDisabled("#save"));
-    await page.getByText("Demo", { exact: false }).first().waitFor();
-    await click("#choices input");
+    await page
+      .locator("#choices")
+      .getByText("Demo", { exact: false })
+      .first()
+      .waitFor();
+    await page.locator("#choices input").first().click();
     assert.equal(
       await page.inputValue("#clientKeyIds"),
       "key_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

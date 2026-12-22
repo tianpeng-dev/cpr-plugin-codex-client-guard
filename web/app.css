@@ -362,7 +362,12 @@ summary:hover {
 }
 .event summary {
   display: grid;
-  grid-template-columns: 78px 2fr 1fr 155px 12px;
+  grid-template-columns: 78px minmax(110px, 1fr) minmax(
+      180px,
+      1.65fr
+    ) 152px 12px;
+  gap: 12px;
+  padding-block: 9px;
   min-height: 48px;
   font-size: 13px;
   font-weight: 450;
@@ -539,22 +544,6 @@ dialog .actions {
   }
   .grid {
     grid-template-columns: 1fr;
-  }
-  .event summary {
-    grid-template-columns: 1fr auto 10px;
-    gap: 4px;
-    padding: 10px 0;
-  }
-  .event summary span:nth-child(2) {
-    grid-column: 1/-1;
-    grid-row: 2;
-  }
-  .model {
-    grid-column: 1/-1;
-    grid-row: 3;
-  }
-  .bar {
-    gap: 10px;
   }
   .actions {
     gap: 6px;
@@ -1017,19 +1006,27 @@ dialog {
 }
 @container guard (max-width:680px) {
   .event summary {
-    grid-template-columns: 78px 1fr 12px;
-    gap: 4px;
+    grid-template-columns: 1fr auto 12px;
+    gap: 5px;
   }
-  .event summary span:nth-child(2) {
+  .event summary .caller,
+  .event summary .why {
     grid-column: 1/-1;
     grid-row: 2;
   }
-  .event summary .model {
-    grid-column: 1/-1;
+  .event summary .why {
     grid-row: 3;
+  }
+  .caller strong,
+  .caller small {
+    display: inline;
+    margin-right: 6px;
   }
   .event time {
     justify-self: end;
+  }
+  .event .facts {
+    grid-template-columns: minmax(0, 1fr);
   }
   .nav,
   .actions,
@@ -1104,4 +1101,66 @@ dialog {
 }
 #breakdown td {
   overflow-wrap: anywhere;
+}
+
+#auditKey {
+  max-width: min(240px, 100%);
+}
+.event .caller,
+.event .why {
+  min-width: 0;
+}
+.event .caller strong,
+.event .why small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.event .caller strong {
+  font-weight: 550;
+}
+.event time,
+.event small,
+.facts dt {
+  font-size: 12px;
+  color: var(--secondary);
+}
+.event small {
+  margin-top: 3px;
+}
+.event .caller small {
+  font-family: var(--mono);
+}
+.facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 20px;
+  margin: 10px 0 16px;
+}
+.facts dd {
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.facts .full dd {
+  font: 12px/1.55 var(--mono);
+}
+#filters {
+  flex-wrap: wrap;
+}
+@container guard (max-width:680px) {
+  .event .caller {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+  }
+  .event .caller strong {
+    margin: 0;
+  }
+  .event .caller small {
+    flex-shrink: 0;
+  }
 }
