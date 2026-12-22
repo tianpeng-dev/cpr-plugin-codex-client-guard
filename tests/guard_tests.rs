@@ -92,8 +92,8 @@ fn sample_runtime_account(
 #[test]
 fn manifest_validates_and_plugin_builds() {
     let parsed = manifest().expect("plugin.json should parse as a valid author manifest");
-    assert_eq!(parsed.id(), PLUGIN_ID);
-    assert_eq!(parsed.version, "0.1.1");
+    assert_eq!(parsed.plugin_id().unwrap(), PLUGIN_ID);
+    assert_eq!(parsed.version.to_string(), "0.1.1");
     let _built = plugin(GuardConfig::default()).expect("plugin should build against manifest");
 }
 
@@ -584,7 +584,7 @@ impl MockHost {
                         &mut self.writer,
                         &Frame::control(Message::Error {
                             id: cb_id,
-                            error: PluginFault::new(ErrorCode::Unavailable, "auth unavailable"),
+                            error: PluginFault::new(ErrorCode::Upstream, "auth unavailable"),
                         }),
                     )
                     .await
@@ -611,7 +611,7 @@ impl MockHost {
                         &mut self.writer,
                         &Frame::control(Message::Error {
                             id: cb_id,
-                            error: PluginFault::new(ErrorCode::NotFound, "account not found"),
+                            error: PluginFault::new(ErrorCode::InvalidInput, "account not found"),
                         }),
                     )
                     .await
@@ -796,7 +796,7 @@ async fn integration_attempt_reads_request_context_headers_and_enforces_oauth_on
         .call(
             1,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             Some(request_context(vec![hdr(
                 "user-agent",
                 REAL_WINDOWS_DESKTOP_UA,
@@ -822,7 +822,7 @@ async fn integration_attempt_reads_request_context_headers_and_enforces_oauth_on
         .call(
             2,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
             serde_json::to_value(attempt_head(
                 Some("openai"),
@@ -851,7 +851,7 @@ async fn integration_attempt_reads_request_context_headers_and_enforces_oauth_on
         .call(
             3,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
             serde_json::to_value(attempt_head(
                 Some("openai"),
@@ -873,7 +873,7 @@ async fn integration_attempt_reads_request_context_headers_and_enforces_oauth_on
         .call(
             4,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
             serde_json::to_value(attempt_head(
                 Some("antigravity"),
@@ -895,7 +895,7 @@ async fn integration_attempt_reads_request_context_headers_and_enforces_oauth_on
         .call(
             5,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
             serde_json::to_value(attempt_head(
                 Some("openai"),
@@ -929,7 +929,7 @@ async fn integration_unknown_account_and_missing_context_policies() {
         .call(
             1,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             Some(request_context(vec![hdr("user-agent", "curl/8.7.1")])),
             serde_json::to_value(attempt_head(
                 Some("openai"),
@@ -955,7 +955,7 @@ async fn integration_unknown_account_and_missing_context_policies() {
         .call(
             2,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             None,
             serde_json::to_value(attempt_head(
                 Some("openai"),
@@ -979,7 +979,7 @@ async fn integration_unknown_account_and_missing_context_policies() {
         .call(
             3,
             HANDLE_METHOD,
-            Stage::Middleware,
+            Stage::Attempt,
             None,
             serde_json::to_value(attempt_head(
                 Some("openai"),
@@ -1013,7 +1013,7 @@ async fn integration_management_cas_rules_validation_and_simulate() {
                 headers: Vec::new(),
                 method: "GET".to_owned(),
                 path: "api/overview".to_owned(),
-                query: Vec::new(),
+                query: String::new(),
                 content_type: None,
             })
             .unwrap(),
@@ -1044,7 +1044,7 @@ async fn integration_management_cas_rules_validation_and_simulate() {
                 headers: Vec::new(),
                 method: "POST".to_owned(),
                 path: "api/rules".to_owned(),
-                query: Vec::new(),
+                query: String::new(),
                 content_type: Some("application/json".to_owned()),
             })
             .unwrap(),
@@ -1076,7 +1076,7 @@ async fn integration_management_cas_rules_validation_and_simulate() {
                 headers: Vec::new(),
                 method: "POST".to_owned(),
                 path: "api/rules".to_owned(),
-                query: Vec::new(),
+                query: String::new(),
                 content_type: Some("application/json".to_owned()),
             })
             .unwrap(),
@@ -1111,7 +1111,7 @@ async fn integration_management_cas_rules_validation_and_simulate() {
                 headers: Vec::new(),
                 method: "POST".to_owned(),
                 path: "api/rules".to_owned(),
-                query: Vec::new(),
+                query: String::new(),
                 content_type: Some("application/json".to_owned()),
             })
             .unwrap(),
@@ -1144,7 +1144,7 @@ async fn integration_management_cas_rules_validation_and_simulate() {
                 headers: Vec::new(),
                 method: "POST".to_owned(),
                 path: "api/simulate".to_owned(),
-                query: Vec::new(),
+                query: String::new(),
                 content_type: Some("application/json".to_owned()),
             })
             .unwrap(),
